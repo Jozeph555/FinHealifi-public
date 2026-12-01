@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import api from "../services/api";
+import StepSkip from "../components/StepSkip";
+import useStepCompletion from "../hooks/useStepCompletion";
 import {
   EDITABLE_GROUPS,
   GROUP_LABELS,
@@ -25,7 +27,7 @@ const QUICK_FILTERS = [
   { key: "all", label: "Усі", params: {} },
   { key: "review", label: "Потребують перегляду", params: { category: "pending" } },
   { key: "review_in", label: "Надходження без категорії", params: { category: "pending", sign: "in" } },
-  { key: "big_pending", label: "Великі pending", params: { category: "pending", sign: "out", sort: "amount_desc" } },
+  { key: "big_pending", label: "Великі нерозмічені", params: { category: "pending", sign: "out", sort: "amount_desc" } },
 ];
 
 const SORT_OPTIONS = [
@@ -235,6 +237,8 @@ export default function Transactions() {
     };
   }, [searchParams, offset, reloadKey]);
 
+  const { complete } = useStepCompletion();
+
   async function handleCategoryChange(txn, category) {
     setSavingId(txn.id);
     setRowErrors((prev) => ({ ...prev, [txn.id]: "" }));
@@ -242,6 +246,7 @@ export default function Transactions() {
       // Без оптимістичного оновлення: рядок оновлюється лише з відповіді.
       const res = await api.patch(`/transactions/${txn.id}`, { category });
       setRows((prev) => prev.map((r) => (r.id === txn.id ? res.data : r)));
+      complete();
     } catch (err) {
       // select контрольований значенням рядка — він сам повертається до попереднього.
       setRowErrors((prev) => ({ ...prev, [txn.id]: errorDetail(err, "Не вдалося змінити категорію.") }));
@@ -259,7 +264,18 @@ export default function Transactions() {
 
   return (
     <div className="space-y-6">
-      <h1 className="font-display text-2xl font-semibold text-forest">Транзакції</h1>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="font-display text-2xl font-semibold text-forest">Транзакції</h1>
+        <div className="flex flex-wrap items-center gap-2">
+          <StepSkip stepKey="categorize" label="Пропустити розмітку" />
+          <Link
+            to="/onboarding"
+            className="rounded-lg bg-forest px-4 py-2 text-sm font-medium text-paper transition hover:bg-forest-light"
+          >
+            Додати дані
+          </Link>
+        </div>
+      </div>
 
       {/* Швидкі фільтри */}
       <div className="flex flex-wrap gap-2">

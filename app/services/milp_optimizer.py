@@ -37,7 +37,7 @@ from pulp import (
 )
 
 from app.core.config import MILP_TIME_LIMIT_SEC
-from app.services.debt_rules import min_payment_lower_bounds
+from app.services.debt_rules import fit_payments_to_budget, min_payment_lower_bounds
 
 # Запас понад ліміт CBC для побудови моделі та обміну файлами з CBC, секунди.
 MILP_TIMEOUT_GRACE_SEC = 5.0
@@ -45,6 +45,17 @@ MILP_TIMEOUT_GRACE_SEC = 5.0
 # Статус, коли CBC зупинився за лімітом часу з допустимим, але не доведено
 # оптимальним розв'язком.
 STATUS_TIME_LIMIT = "Time Limit"
+
+# Статус розв'язку, сума неокруглених платежів якого в якомусь місяці більша за
+# бюджет понад MILP_BUDGET_NOISE_UAH.
+STATUS_BUDGET_VIOLATED = "Budget Violated"
+
+# Похибка, з якою CBC повертає суму платежів місяця, грн. Значення змінних
+# розв'язку записуються з 8 значущими цифрами (похибка до 5·10⁻⁸ від значення),
+# тож для місячного бюджету до 200 000 грн сума платежів відрізняється від
+# точної менше ніж на 0,01 грн. Менше перевищення бюджету знімається
+# округленням до копійок; більше — розв'язок поза бюджетом.
+MILP_BUDGET_NOISE_UAH = 0.01
 
 
 async def solve_in_thread(solver_fn, *args):
@@ -77,9 +88,12 @@ def optimize_milp(debts: list[dict], monthly_budget: float, months: int = 36) ->
     Returns:
         Словник зі статусом солвера (status), months_to_payoff (None, якщо борги
         не погашено за горизонт), total_interest_paid, monthly_log (до місяця
-        погашення або на весь горизонт) і final_balances. Статус "Optimal" лише
+        погашення або на весь горизонт; платежі в цілих копійках, сума місяця
+        не більша за бюджет) і final_balances. Статус "Optimal" лише
         для доведено оптимального розв'язку; розв'язок, знайдений до вичерпання
-        ліміту часу без доведення оптимальності, має статус STATUS_TIME_LIMIT.
+        ліміту часу без доведення оптимальності, має статус STATUS_TIME_LIMIT;
+        розв'язок, сума платежів якого в якомусь місяці більша за бюджет понад
+        MILP_BUDGET_NOISE_UAH, — статус STATUS_BUDGET_VIOLATED.
     """
     names = [d["name"] for d in debts]
     balance0 = {d["name"]: d["balance"] for d in debts}
@@ -140,9 +154,18 @@ def optimize_milp(debts: list[dict], monthly_budget: float, months: int = 36) ->
 
     monthly_log = []
     months_to_payoff = None
+    over_budget = False
     for t in range(1, months + 1):
         bals = {n: round(balance[(n, t)].value() or 0, 2) for n in names}
-        pays = {n: round(payment[(n, t)].value() or 0, 2) for n in names}
+        # Платежі в цілих копійках, сума не більша за бюджет: надлишок від
+        # округлення й похибки розв'язувача знімається спершу з боргів, що
+        # лишаються відкритими, за спаданням ставки — як в avalanche
+        # (debt_optimizer.simulate_strategy).
+        raw = {n: payment[(n, t)].value() or 0 for n in names}
+        over_budget = over_budget or sum(raw.values()) > monthly_budget + MILP_BUDGET_NOISE_UAH
+        priority = sorted(names, key=lambda n: (bals[n] <= 0.01, -rate[n]))
+        pays = {n: kop / 100 for n, kop in
+                fit_payments_to_budget(raw, monthly_budget, priority, keep_overspend=False).items()}
         ints = {n: round(interest[(n, t)].value() or 0, 2) for n in names}
         total_balance = round(sum(bals.values()), 2)
         monthly_log.append({
@@ -154,6 +177,9 @@ def optimize_milp(debts: list[dict], monthly_budget: float, months: int = 36) ->
         })
         if months_to_payoff is None and total_balance <= 0.01:
             months_to_payoff = t
+
+    if status == "Optimal" and over_budget:
+        status = STATUS_BUDGET_VIOLATED
 
     return {
         "strategy": "milp",

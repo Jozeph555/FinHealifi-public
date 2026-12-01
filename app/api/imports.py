@@ -9,6 +9,7 @@
 Вміст файлу між кроками зберігається в пам'яті процесу і не переживає
 перезапуск сервера.
 """
+import math
 import uuid
 from datetime import datetime
 
@@ -26,6 +27,8 @@ from app.services.statement_importer import (
     read_statement_file,
     find_header_row,
     normalize_category,
+    is_blank,
+    reject_debit_credit_headers,
     _clean_number,
 )
 from app.services.categorization import categorize_all_transactions
@@ -66,7 +69,7 @@ async def preview_statement_import(
 ):
     """Розбирає файл виписки й повертає попередній перегляд разом з import_id.
 
-    Повертає 422, якщо файл не вдалося розібрати.
+    Повертає 422, якщо файл не вдалося розібрати або в заголовках є «дебет»/«кредит».
     """
     file_bytes = await file.read()
     try:
@@ -108,11 +111,16 @@ async def confirm_statement_import(
     Створює рахунок з source_type='csv_import', вставляє транзакції, видаляє
     дублікати між джерелами й запускає категоризацію. Потрібен bank_id або
     custom_bank_name. Повертає 404, якщо import_id не знайдено, 403 — якщо він
-    чужий, 422 — якщо мапінг чи дані непридатні.
+    чужий, 422 — якщо мапінг чи дані непридатні або в заголовках є «дебет»/«кредит».
+
+    Рядок пропускається, якщо дата порожня (no_date) або не розбирається
+    (bad_date), якщо сума порожня — в єдиній колонці суми або в обох колонках
+    видатку й надходження (no_amount), або не розбирається як скінченне число
+    (bad_amount). Порожня сума не замінюється нулем.
 
     Returns:
-        account_id, кількості створених, пропущених і видалених дублікатів,
-        статистика категоризації.
+        account_id, кількості створених, пропущених (skipped і skipped_reasons
+        за причинами) і видалених дублікатів, статистика категоризації.
     """
     cached = _pending_imports.get(request.import_id)
     if cached is None:
@@ -125,6 +133,10 @@ async def confirm_statement_import(
 
     raw_df = read_statement_file(cached["file_bytes"], cached["filename"])
     header_row = find_header_row(raw_df)
+    try:
+        reject_debit_credit_headers(raw_df.iloc[header_row].tolist())
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
     headers = raw_df.iloc[header_row].astype(str).str.lower().str.strip().tolist()
     data = raw_df.iloc[header_row + 1:].reset_index(drop=True)
 
@@ -179,44 +191,39 @@ async def confirm_statement_import(
     db.add(account)
 
     created_count = 0
-    skipped_count = 0
+    skipped_reasons = {"no_date": 0, "bad_date": 0, "no_amount": 0, "bad_amount": 0}
 
     # Дати розбираються окремим проходом до вставки: точність часу визначається
-    # по всій колонці. Для PDF точність — завжди 'date'.
-    parsed_dates = []
+    # по всій колонці. Для PDF точність — завжди 'date'. Замість дати, яку не
+    # вдалося отримати, у списку — причина пропуску рядка.
+    parsed_dates: list[datetime | str] = []
     for _, row in data.iterrows():
+        raw_date = row.iloc[mapping["date"]]
+        if is_blank(raw_date):
+            parsed_dates.append("no_date")
+            continue
         try:
-            parsed_dates.append(dateutil_parser.parse(str(row.iloc[mapping["date"]]), dayfirst=True))
-        except (ValueError, TypeError):
-            parsed_dates.append(None)
+            parsed_dates.append(dateutil_parser.parse(str(raw_date), dayfirst=True))
+        except (ValueError, TypeError, OverflowError):
+            parsed_dates.append("bad_date")
     if cached["filename"].lower().endswith(".pdf"):
         time_precision = "date"
     else:
-        time_precision = _infer_column_time_precision([d for d in parsed_dates if d is not None])
+        time_precision = _infer_column_time_precision([d for d in parsed_dates if isinstance(d, datetime)])
 
     for (_, row), date_value in zip(data.iterrows(), parsed_dates):
-        if date_value is None:
-            skipped_count += 1
+        if not isinstance(date_value, datetime):
+            skipped_reasons[date_value] += 1
             continue
 
-        if has_single_amount:
-            try:
-                amount = _clean_number(row.iloc[mapping["amount_signed"]])
-            except (ValueError, TypeError):
-                skipped_count += 1
-                continue
-        else:
-            try:
-                income = _clean_number(row.iloc[mapping["amount_income"]]) if not pd_isna(row.iloc[mapping["amount_income"]]) else 0.0
-                expense = _clean_number(row.iloc[mapping["amount_expense"]]) if not pd_isna(row.iloc[mapping["amount_expense"]]) else 0.0
-                amount = income - expense
-            except (ValueError, TypeError):
-                skipped_count += 1
-                continue
+        amount, skip_reason = _row_amount(row, mapping, has_single_amount)
+        if skip_reason:
+            skipped_reasons[skip_reason] += 1
+            continue
 
-        description = (
-            str(row.iloc[mapping["description"]]) if "description" in mapping else None
-        )
+        # Порожня клітинка опису (NaN з CSV/XLSX, None з PDF) — NULL, а не рядок 'nan'/'None'.
+        raw_description = row.iloc[mapping["description"]] if "description" in mapping else None
+        description = None if is_blank(raw_description) else str(raw_description)
 
         amount_kopecks = int(round(amount * 100))
 
@@ -266,13 +273,34 @@ async def confirm_statement_import(
     return {
         "account_id": account_id,
         "created": created_count,
-        "skipped": skipped_count,
+        "skipped": sum(skipped_reasons.values()),
+        "skipped_reasons": skipped_reasons,
         "duplicates_removed": dedup_result.removed_count,
         "categorization": categorization_stats,
     }
 
 
-def pd_isna(value) -> bool:
-    """Перевіряє значення на NaN/None через pandas."""
-    import pandas as pd
-    return pd.isna(value)
+def _row_amount(row, mapping: dict, single_amount: bool) -> tuple[float | None, str | None]:
+    """Повертає суму рядка в гривнях або причину пропуску.
+
+    З єдиною колонкою суми сума — її значення. З колонками видатку й
+    надходження сума — надходження мінус видаток; порожня клітинка однієї з
+    них дорівнює 0, якщо інша заповнена.
+
+    Returns:
+        (сума, None) або (None, "no_amount" — сума порожня / "bad_amount" —
+        значення не розбирається як скінченне число).
+    """
+    if single_amount:
+        cells = [row.iloc[mapping["amount_signed"]]]
+    else:
+        cells = [row.iloc[mapping["amount_income"]], row.iloc[mapping["amount_expense"]]]
+    if all(is_blank(cell) for cell in cells):
+        return None, "no_amount"
+    try:
+        values = [0.0 if is_blank(cell) else _clean_number(cell) for cell in cells]
+    except (ValueError, TypeError):
+        return None, "bad_amount"
+    if not all(math.isfinite(v) for v in values):
+        return None, "bad_amount"
+    return (values[0] if single_amount else values[0] - values[1]), None

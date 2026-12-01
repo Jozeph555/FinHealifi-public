@@ -13,10 +13,17 @@
 min_payment_lower_bounds задає нижні межі мінімуму й працює як з числами, так
 і з лінійними виразами PuLP (у MILP — коефіцієнти обмежень). debt_min_payment
 рахує з них число для конкретного балансу.
+
+fit_payments_to_budget переводить платежі місяця плану в цілі копійки так, щоб
+їхня сума не перевищувала бюджет у копійках.
 """
+from decimal import ROUND_HALF_UP, Decimal
 
 REVOLVING_MIN_RATE = 0.04
 REVOLVING_MIN_FLOOR = 200
+
+# Похибка float-арифметики суми платежів місяця, грн.
+FLOAT_EPS_UAH = 1e-6
 
 
 def min_payment_lower_bounds(debt_type: str, balance_start, min_payment: float | None) -> list:
@@ -54,3 +61,41 @@ def debt_min_payment(debt_type: str, balance_start: float, monthly_rate: float,
         return 0.0
     required = max(min_payment_lower_bounds(debt_type, balance_start, min_payment))
     return min(required, balance_start * (1 + monthly_rate))
+
+
+def to_kop(value) -> int:
+    """Переводить суму в гривнях у цілі копійки, half-up."""
+    return int((Decimal(str(value)) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def fit_payments_to_budget(payments: dict[str, float], monthly_budget: float,
+                           priority: list[str], keep_overspend: bool = True) -> dict[str, int]:
+    """Переводить платежі місяця в цілі копійки, не перевищуючи бюджет.
+
+    Кожен платіж і бюджет переводяться в копійки через to_kop. Якщо неокруглена
+    сума не більша за бюджет (з точністю FLOAT_EPS_UAH), а сума в копійках
+    більша за бюджет у копійках, надлишок від округлення знімається з платежів
+    боргів у порядку priority, з кожного не більше за його платіж. Якщо
+    неокруглена сума більша за бюджет і keep_overspend=True, платежі лишаються
+    як є; з keep_overspend=False надлишок знімається завжди.
+
+    Args:
+        payments: Платежі місяця за назвою боргу, грн.
+        monthly_budget: Місячний бюджет, грн.
+        priority: Назви боргів у порядку, в якому з них знімається надлишок.
+        keep_overspend: Не коригувати платежі, неокруглена сума яких більша за бюджет.
+
+    Returns:
+        Платежі місяця в копійках за назвою боргу.
+    """
+    kop = {name: to_kop(p) for name, p in payments.items()}
+    if keep_overspend and sum(payments.values()) > monthly_budget + FLOAT_EPS_UAH:
+        return kop
+    excess = sum(kop.values()) - to_kop(monthly_budget)
+    for name in priority:
+        if excess <= 0:
+            break
+        cut = min(excess, kop[name])
+        kop[name] -= cut
+        excess -= cut
+    return kop

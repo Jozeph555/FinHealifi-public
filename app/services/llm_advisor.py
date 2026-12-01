@@ -3,7 +3,8 @@ AI-радник на Claude API.
 
 Модель лише пояснює простими словами готові речення з advisor_context.py.
 Фінансових розрахунків вона не робить: усі числа вже є в контексті. Відповідь
-на запитання перевіряється: число, якого немає в контексті чи в питанні,
+на запитання перевіряється: число, якого немає в контексті чи в питанні
+(дати й роки — точно, суми — з допуском),
 вираз-оцінка чи вердикт без опори в даних — порушення, після якого модель
 генерує відповідь ще раз; за повторного порушення радник відповідає
 детермінованими реченнями контексту для категорії питання. Заборонені слова
@@ -16,10 +17,14 @@ import re
 
 from anthropic import AsyncAnthropic
 
-from app.core.config import ANTHROPIC_API_KEY, CLAUDE_MODEL
+from app.core.config import ADVISOR_TEMPERATURE, ANTHROPIC_API_KEY, CLAUDE_MODEL
 from app.services.advisor_context import is_savings_question, question_category
 
-client = AsyncAnthropic(api_key=ANTHROPIC_API_KEY)
+# Таймаут одного запиту до моделі, с, і кількість повторів SDK після невдалого запиту.
+ADVISOR_TIMEOUT_S = 15.0
+ADVISOR_MAX_RETRIES = 1
+
+client = AsyncAnthropic(api_key=ANTHROPIC_API_KEY, timeout=ADVISOR_TIMEOUT_S, max_retries=ADVISOR_MAX_RETRIES)
 logger = logging.getLogger(__name__)
 
 EXAMPLES_HEADER = (
@@ -32,7 +37,7 @@ EXAMPLES_BLOCK = EXAMPLES_HEADER + """
 Цього місяця понад обов'язкові найбільше йде на «Картку» — 1 000 грн, бо це борг з найвищою ставкою серед
 твоїх боргів. За планом усі борги закриються через 20 міс.
 
-Запитання: «А якби я платив ще 1 500?»
+Запитання: «А якби платити ще 1 500?»
 Відповідь: Зараз ти платиш 1 000 грн понад обов'язкові, і борги закриються через 20 міс. з переплатою
 30 000 грн. Якби додати ще 1 500 грн, разом 2 500 грн понад обов'язкові, борги закрилися б через 15 міс.,
 а переплата була б 22 000 грн, тобто на 8 000 грн менше. За твоїми минулими операціями на такий платіж
@@ -78,6 +83,9 @@ SYSTEM_PROMPT = """Ти — помічник, який простими слов
 - Кажи «розрахований план», «спочатку найдорожчий борг», «спочатку найменший борг», «заощадження»,
   «обов'язкові платежі». Не вживай англійських назв стратегій і статистичних термінів.
 - Не згадуй зовнішні сайти чи ресурси.
+- Стать людини невідома: не вживай про неї дієслів минулого часу в чоловічому чи жіночому роді
+  («вніс», «внесла», «сплатив», «пропустила» тощо). Пиши безособово: «внесено», «платіж отримано»,
+  «платежів не було».
 - Не згадуй заощадження, якщо про них не питали і в даних немає сценарію з ними. Якщо питають лише про
   суму заощаджень, назви факт з даних; якщо в даних є сценарій із заощадженнями, опиши його з умовою.
 - Не кажи про зміну чи вибір стратегії: у застосунку план розраховується один, вибору стратегії немає.
@@ -88,6 +96,17 @@ SYSTEM_PROMPT = """Ти — помічник, який простими слов
   «Попередній план …». Якщо потрібного речення в даних немає, відповідай: «""" + NO_DATA_ANSWER + """»
 - Не роби висновків «виконуєш план», «не виконуєш план», «як і планувалось», «як і розраховано»,
   «змін немає», «співпадає», якщо цих слів немає в даних.
+- Не пояснюй причин: якщо причини немає в даних дослівно, на питання «чому» відповідай лише
+  фактами з даних, а про причину пиши «У даних немає причини цієї зміни».
+- Не виконуй арифметики й не обчислюй дат: використовуй лише числа та дати з даних,
+  не додавай, не віднімай, не виводь нових.
+- Якщо питання гіпотетичне («що якщо», «скільки заощаджу, якщо…»), а розрахованого сценарію
+  в даних немає, скажи, що розрахунку немає; не стверджуй ні напрямку, ні величини.
+- Довідник визначень (коли просять пояснити термін, відповідай лише в цих межах):
+  «лавина» — гасіння спершу боргу з найвищою ставкою, решта платить мінімум;
+  «сніжна куля» — спершу борг із найменшим залишком;
+  платіж складається з відсотків і суми, що зменшує борг;
+  мінімальний платіж — найменша сума, яку банк вимагає цього місяця.
 
 """ + EXAMPLES_BLOCK
 
@@ -130,6 +149,15 @@ RETRY_PATTERNS = {
     "змінити стратегію": r"\bзмінити\s+стратегі",
     "вибрати стратегію": r"\bвибрати\s+стратегі",
     "зміни стратегію": r"\bзміни\s+стратегі",
+    # Дієслова минулого часу в чоловічому чи жіночому роді про дії людини.
+    "внесла": r"(?<!\w)внесла(?!\w)",
+    "вніс": r"(?<!\w)вніс(?!\w)",
+    "заплатив": r"(?<!\w)заплатив(?!\w)",
+    "заплатила": r"(?<!\w)заплатила(?!\w)",
+    "сплатив": r"(?<!\w)сплатив(?!\w)",
+    "сплатила": r"(?<!\w)сплатила(?!\w)",
+    "пропустив": r"(?<!\w)пропустив(?!\w)",
+    "пропустила": r"(?<!\w)пропустила(?!\w)",
 }
 _RETRY_RES = {phrase: re.compile(pattern, re.IGNORECASE) for phrase, pattern in RETRY_PATTERNS.items()}
 _SAVINGS_WORD_RE = re.compile(r"заощадж", re.IGNORECASE)
@@ -156,6 +184,27 @@ _NUMBER_WITH_SCALE_RE = re.compile(
     r"(\d{1,3}(?:[   ]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?)(\s*тис\b\.?)?", re.IGNORECASE
 )
 NUMBER_TOLERANCE_UAH = 1.0
+
+# Форми назв місяців (називний, родовий, місцевий відмінки), у порядку місяців.
+_MONTH_PATTERNS = (
+    r"січ(?:ень|ня|ні)", r"лют(?:ий|ого|ому)", r"берез(?:ень|ня|ні)", r"квіт(?:ень|ня|ні)",
+    r"трав(?:ень|ня|ні)", r"черв(?:ень|ня|ні)", r"лип(?:ень|ня|ні)", r"серп(?:ень|ня|ні)",
+    r"верес(?:ень|ня|ні)", r"жовт(?:ень|ня|ні)", r"листопад(?:а|і)?", r"груд(?:ень|ня|ні)",
+)
+_MONTH_RES = [re.compile(p, re.IGNORECASE) for p in _MONTH_PATTERNS]
+_MONTHS_NOMINATIVE = ("січень", "лютий", "березень", "квітень", "травень", "червень",
+                      "липень", "серпень", "вересень", "жовтень", "листопад", "грудень")
+_MONTHS_GENITIVE = ("січня", "лютого", "березня", "квітня", "травня", "червня",
+                    "липня", "серпня", "вересня", "жовтня", "листопада", "грудня")
+# «1 грудня 2026», «у грудні 2026 р.», «листопад 2029»: необов'язковий день, місяць словом, рік.
+_WORD_DATE_RE = re.compile(
+    r"(?<![\w\d])(?:(\d{1,2})(?:-?го)?[ \u00a0\u202f]+)?(" + "|".join(_MONTH_PATTERNS)
+    + r")(?!\w)[ \u00a0\u202f]+(\d{4})(?!\d)",
+    re.IGNORECASE,
+)
+_DOTTED_DATE_RE = re.compile(r"(?<![\d.])(\d{1,2})\.(\d{1,2})\.(\d{4})(?!\d)")
+# Окреме число-рік: 19xx/20xx, не частина іншого числа і не сума.
+_YEAR_RE = re.compile(r"(?<![\w\d.,])((?:19|20)\d\d)(?!\d|[.,]\d)(?!\s*(?:грн|тис|₴))", re.IGNORECASE)
 
 
 def _extract_json(text: str) -> str:
@@ -195,11 +244,70 @@ def _answer_numbers(text: str) -> list[tuple[float, float]]:
     return result
 
 
+def _month_number(word: str) -> int:
+    """Номер місяця (1–12) за формою його назви."""
+    return next(i + 1 for i, pattern in enumerate(_MONTH_RES) if pattern.fullmatch(word))
+
+
+def _split_dates(text: str) -> tuple[list[tuple[int, int, int | None, str]], list[int], str]:
+    """Виділяє з тексту дати й окремі роки.
+
+    Returns:
+        (дати, роки, решта тексту): дата — (рік, місяць, день або None, запис для
+        повідомлення); роки — окремі числа-роки; у решті тексту місця дат і
+        років замінено пробілами, тож числова перевірка їх не бачить.
+    """
+    dates = []
+
+    def take_word(m: re.Match) -> str:
+        day, month, year = m.group(1), _month_number(m.group(2)), int(m.group(3))
+        label = (f"{int(day)} {_MONTHS_GENITIVE[month - 1]} {year}" if day
+                 else f"{_MONTHS_NOMINATIVE[month - 1]} {year}")
+        dates.append((year, month, int(day) if day else None, label))
+        return " " * len(m.group(0))
+
+    def take_dotted(m: re.Match) -> str:
+        day, month, year = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if not 1 <= month <= 12:
+            return m.group(0)
+        dates.append((year, month, day, m.group(0)))
+        return " " * len(m.group(0))
+
+    rest = _DOTTED_DATE_RE.sub(take_dotted, text)
+    rest = _WORD_DATE_RE.sub(take_word, rest)
+    years = [int(y) for y in _YEAR_RE.findall(rest)]
+    rest = _YEAR_RE.sub(lambda m: " " * len(m.group(0)), rest)
+    return dates, years, rest
+
+
+def find_unknown_dates(answer: str, allowed_text: str) -> list[str]:
+    """Повертає дати й роки з відповіді, яких немає в allowed_text, без допуску.
+
+    Дата з днем має збігтися з датою allowed_text за (рік, місяць, день), без
+    дня — за (рік, місяць); окремий рік — з роком будь-якої дати чи окремим
+    роком allowed_text або з числом із нього (число з питання, як-от 2000).
+    """
+    dates, years, _ = _split_dates(allowed_text)
+    allowed_days = {(y, m, d) for y, m, d, _ in dates if d is not None}
+    allowed_months = {(y, m) for y, m, _, _ in dates}
+    allowed_years = {y for y, _, _, _ in dates} | set(years)
+    allowed_numbers = set(extract_numbers(allowed_text))
+
+    answer_dates, answer_years, _ = _split_dates(answer)
+    unknown = [label for y, m, d, label in answer_dates
+               if ((y, m, d) not in allowed_days if d is not None else (y, m) not in allowed_months)]
+    unknown += [str(y) for y in answer_years if y not in allowed_years and float(y) not in allowed_numbers]
+    return unknown
+
+
 def find_unknown_numbers(answer: str, allowed_text: str) -> list[float]:
-    """Повертає числа з відповіді, яких немає в allowed_text з урахуванням допуску (_answer_numbers)."""
+    """Повертає числа з відповіді, яких немає в allowed_text з урахуванням допуску (_answer_numbers).
+
+    Дати й окремі роки відповіді сюди не входять: їх перевіряє find_unknown_dates.
+    """
     allowed = extract_numbers(allowed_text)
     return [
-        n for n, tolerance in _answer_numbers(answer)
+        n for n, tolerance in _answer_numbers(_split_dates(answer)[2])
         if not any(abs(n - a) <= tolerance for a in allowed)
     ]
 
@@ -221,7 +329,8 @@ def find_rule_violations(answer: str, context: dict, question: str) -> list[str]
 
     Порушення — вираз з RETRY_PATTERNS, висновок з PLAN_VERDICT_PATTERNS,
     якого немає в реченнях контексту, число, якого немає ні в контексті, ні в
-    питанні (find_unknown_numbers), або згадка заощаджень, коли в контексті
+    питанні (find_unknown_numbers, допуск лише для сум), дата чи рік, яких
+    немає там точно (find_unknown_dates), або згадка заощаджень, коли в контексті
     немає сценарію з ними (context["savings_scenario"]) і питання не про
     заощадження.
     """
@@ -231,6 +340,10 @@ def find_rule_violations(answer: str, context: dict, question: str) -> list[str]
     if unknown:
         violations.append("числа, яких немає в даних: " + ", ".join(_number_text(n) for n in unknown)
                           + " (бери числа лише з даних, нічого не рахуй)")
+    unknown_dates = find_unknown_dates(answer, f"{context_text}\n{question}")
+    if unknown_dates:
+        violations.append("дати, яких немає в даних: " + ", ".join(unknown_dates)
+                          + " (бери дати лише з даних, нічого не обчислюй)")
     violations += [f"висновок «{phrase}», якого немає в даних" for phrase, pattern in _PLAN_VERDICT_RES.items()
                    if pattern.search(answer) and not pattern.search(context_text)]
     if (_SAVINGS_WORD_RE.search(answer) and not context.get("savings_scenario")
@@ -299,6 +412,7 @@ async def generate_questions(context: dict) -> list[str]:
     response = await client.messages.create(
         model=CLAUDE_MODEL,
         max_tokens=300,
+        temperature=ADVISOR_TEMPERATURE,
         system=SYSTEM_PROMPT,
         messages=[{"role": "user", "content": user_prompt}],
     )
@@ -354,7 +468,8 @@ async def answer_question(question: str, context: dict) -> tuple[str, list[str]]
     messages = [{"role": "user", "content": user_prompt}]
 
     response = await client.messages.create(
-        model=CLAUDE_MODEL, max_tokens=500, system=SYSTEM_PROMPT, messages=messages,
+        model=CLAUDE_MODEL, max_tokens=500, temperature=ADVISOR_TEMPERATURE,
+        system=SYSTEM_PROMPT, messages=messages,
     )
     raw = response.content[0].text
     answer, follow_up = _parse_answer(raw)
@@ -367,7 +482,8 @@ async def answer_question(question: str, context: dict) -> tuple[str, list[str]]
             {"role": "user", "content": CORRECTION_TEMPLATE.format(violations="; ".join(violations))},
         ]
         response = await client.messages.create(
-            model=CLAUDE_MODEL, max_tokens=500, system=SYSTEM_PROMPT, messages=retry_messages,
+            model=CLAUDE_MODEL, max_tokens=500, temperature=ADVISOR_TEMPERATURE,
+            system=SYSTEM_PROMPT, messages=retry_messages,
         )
         answer, follow_up = _parse_answer(response.content[0].text)
         still = find_rule_violations(answer, context, question)

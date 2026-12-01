@@ -121,6 +121,16 @@ assert.equal(m.draftView(null, onlyV1), null);
 assert.equal(m.draftView({ plan_id: "p1" }, onlyV1), null, "прийнята чернетка — без окремого блоку");
 assert.equal(m.draftView({ plan_id: "p2" }, v1AndV2), null);
 
+// Підпис блоку платежів: «цього місяця» — лише за наявності запису розкладу на поточний місяць.
+// Прийнятий план із записом на поточний місяць (листопад):
+assert.equal(m.firstMonthHeading(m.currentMonthPayments(v1, "2026-11-20")), "Скільки платити цього місяця");
+// Прийнятий план без запису на поточний місяць (грудень відсутній у розкладі v1 і v2):
+assert.equal(m.firstMonthHeading(m.currentMonthPayments(v1, "2026-12-03")), "Скільки платити в перший місяць плану");
+assert.equal(m.firstMonthHeading(m.currentMonthPayments(v2, "2026-12-03")), "Скільки платити в перший місяць плану");
+// Розклад чернетки (без календарних місяців) і відсутній план:
+assert.equal(m.firstMonthHeading(null), "Скільки платити в перший місяць плану");
+assert.equal(m.firstMonthHeading(m.currentMonthPayments(null, "2026-11-20")), "Скільки платити в перший місяць плану");
+
 let draft = m.draftView(fresh, null);
 assert.equal(draft.status, "ok");
 assert.deepEqual(draft.notes, [m.DRAFT_NOTE]);
@@ -183,7 +193,7 @@ const dashDraft = { plan_id: "p9", months_to_payoff: 21, total_interest_paid: 48
 const firstCmp = { milp: { months_to_payoff: 23, total_interest_paid: 45930 },
   avalanche: { months_to_payoff: 23, total_interest_paid: 61500 } };
 const firstV = { version_id: "v1", source_plan_id: "p9", start_kind: "acceptance_balances", effective_from: "2026-11-01",
-  materialized: true, months_to_payoff: 23, total_interest: 45930, comparison: firstCmp,
+  materialized: true, months_to_payoff: 23, payoff_month: "2028-09", total_interest: 45930, comparison: firstCmp,
   comparison_based_on: "balances_at_acceptance" };
 assert.equal(m.dashboardPlanView(null, null), null);
 
@@ -191,6 +201,7 @@ let dash = m.dashboardPlanView(null, dashDraft);
 assert.equal(dash.kind, "draft");
 assert.equal(dash.caption, "Чернетка, ще не прийнята");
 assert.equal(dash.monthsToPayoff, 21);
+assert.equal(dash.payoffMonth, null, "у чернетки місяця закриття за прийнятим планом немає");
 assert.equal(dash.totalInterest, 48210);
 assert.equal(dash.comparison, cmp);
 assert.equal(dash.comparisonCaption, null);
@@ -200,6 +211,9 @@ dash = m.dashboardPlanView({ ...firstV, effective: firstV, pending: null }, { ..
 assert.equal(dash.kind, "accepted");
 assert.equal(dash.caption, "Прийнятий план, діє з 1 листопада 2026");
 assert.equal(dash.monthsToPayoff, 23);
+assert.equal(dash.payoffMonth, "2028-09");
+assert.equal(`${m.PAYOFF_MONTH_CAPTION} ${pf.monthNameUk(dash.payoffMonth)}`,
+  "За прийнятим планом борги закриються: вересень 2028 р.");
 assert.equal(dash.totalInterest, 45930);
 assert.equal(dash.pendingText, null);
 assert.equal(dash.comparison, firstCmp, "порівняння з вихідної чернетки версії, а не з останньої");
@@ -218,6 +232,7 @@ dash = m.dashboardPlanView({ ...secondV, effective: { ...firstV, status: "supers
   { ...dashDraft, plan_id: "p10" });
 assert.equal(dash.caption, "Прийнятий план, діє з 1 листопада 2026");
 assert.equal(dash.pendingText, "Новий план почне діяти з 1 грудня 2026.");
+assert.equal(dash.payoffMonth, "2028-09", "місяць закриття — з чинної версії, не з очікуваної");
 
 // --- очікувана версія з орієнтовними числами чернетки ---
 const pendingWithPreview = { ...secondV, extra_monthly: 1500,
@@ -274,6 +289,20 @@ assert.equal(m.draftDetailsCaption({ plan_id: "p9" }, withPreview),
   "Розрахунок прийнятого плану, діє з 1 листопада 2026");
 assert.equal(m.draftDetailsCaption({ plan_id: "p9" }, { ...firstV, effective: firstV, pending: null }),
   "Розрахунок прийнятого плану, діє з 1 листопада 2026");
+assert.equal(m.draftNumbersReplacedNote({ plan_id: "p9" }, { ...firstV, effective: firstV, pending: null }), null,
+  "версія від залишків на момент прийняття — числа чернетки збігаються, показуються");
+assert.equal(m.draftNumbersReplacedNote(null, firstV), null);
+assert.equal(m.draftNumbersReplacedNote({ plan_id: "p11" }, null), null);
+// Друга версія, перерахована від фактичних залишків 1 грудня: число чернетки не показується.
+const secondMat = { ...secondV, materialized: true, months_to_payoff: 23, total_interest: 40458 };
+const activeSecond = { ...secondMat, effective: secondMat, pending: null };
+assert.equal(m.draftDetailsCaption({ plan_id: "p10" }, activeSecond), "Розрахунок на момент побудови плану");
+assert.equal(m.draftNumbersReplacedNote({ plan_id: "p10" }, activeSecond),
+  "Прийнятий план перераховано від фактичних залишків на 1 грудня 2026, тому строк і переплата — лише в " +
+  "блоці «Прийнятий план» вище. Нижче — графік на момент побудови.");
+assert.equal(m.draftNumbersReplacedNote({ plan_id: "p9" }, activeSecond), null, "чернетка не джерело показаної версії");
+// Ще не зафіксована друга версія (очікує початку дії) — числа чернетки лишаються з підписом очікування.
+assert.equal(m.draftNumbersReplacedNote({ plan_id: "p10" }, withPreview), null);
 assert.equal(dash.monthsToPayoff, 23);
 
 // Чинна версія від залишків на початок місяця: порівняння сховано навіть із «її» чернеткою.
@@ -509,3 +538,60 @@ assert.equal(num.clampInteger("012", 1, 24, 1), 12);
 assert.equal(num.clampInteger("99", 1, 24, 1), 24);
 
 console.log("debtPlan.js, planFact.js, numberInput.js і money.js: усі перевірки пройдено");
+
+// --- додатковий платіж для нового плану за замовчуванням ---
+const debtsB = [
+  { name: "Кредитна картка", is_active: true, current_min_payment: 1546.8092 },
+  { name: "Споживчий кредит", is_active: true, current_min_payment: 3650 },
+  { name: "Позика від МФО", is_active: true, current_min_payment: 1050 },
+];
+assert.equal(m.currentMinTotal(debtsB), 6246.81);
+assert.equal(m.defaultExtraPayment(7746.81, m.currentMinTotal(debtsB)), 1500, "склад той самий — додатковий як у прийнятому");
+const debtsB12 = [...debtsB, { name: "Розстрочка", is_active: true, current_min_payment: 833.33 }];
+assert.equal(m.currentMinTotal(debtsB12), 7080.14);
+assert.equal(m.defaultExtraPayment(7746.81, m.currentMinTotal(debtsB12)), 666.67, "Разом лишається 7 746,81");
+const debtsB6 = [...debtsB, { name: "Розстрочка", is_active: true, current_min_payment: 1666.67 }];
+assert.equal(m.defaultExtraPayment(7746.81, m.currentMinTotal(debtsB6)), 0, "обов'язкові більші за Разом — 0, не від'ємне");
+assert.equal(m.currentMinTotal([...debtsB, { name: "Старий формат", is_active: true }]), null);
+assert.equal(m.currentMinTotal([...debtsB, { name: "Погашений", is_active: false, current_min_payment: null }]), 6246.81);
+assert.equal(m.currentMinTotal([]), 0);
+assert.equal(m.defaultExtraPayment(null, 6246.81), null, "без прийнятого плану значення не підставляється");
+assert.equal(m.defaultExtraPayment(7746.81, null), null);
+assert.equal(m.extraInputText(1500), "1500");
+assert.equal(m.extraInputText(666.67), "666.67");
+assert.equal(m.extraInputText(0), "0");
+
+// --- чернетка: орієнтовне закриття і зміна щомісячного платежу ---
+const freshDraft = { months_to_payoff: 22, balances_changed: false, structure_changed: false };
+assert.equal(m.draftPayoffMonth(freshDraft, "2026-12-02"), "2028-09", "22 міс. від грудня 2026");
+assert.equal(m.draftPayoffMonth({ ...freshDraft, months_to_payoff: 29 }, "2026-12-02"), "2029-04");
+assert.equal(m.draftPayoffMonth({ ...freshDraft, months_to_payoff: 1 }, "2026-12-31"), "2026-12", "перший місяць — місяць побудови");
+assert.equal(m.draftPayoffMonth({ ...freshDraft, months_to_payoff: 13 }, "2026-01-15"), "2027-01");
+assert.equal(m.draftPayoffMonth({ ...freshDraft, balances_changed: true }, "2026-12-02"), null, "залишки змінилися");
+assert.equal(m.draftPayoffMonth({ ...freshDraft, structure_changed: true }, "2026-12-02"), null, "склад змінився");
+assert.equal(m.draftPayoffMonth({ ...freshDraft, balances_changed: null, structure_changed: null }, "2026-12-02"), null,
+  "актуальність невідома");
+assert.equal(m.draftPayoffMonth({ ...freshDraft, months_to_payoff: null }, "2026-12-02"), null, "не погашає за горизонт");
+assert.equal(m.draftPayoffMonth(freshDraft, null), null);
+// Щойно побудована чернетка (відповідь POST /debt/optimize, source "fresh") не має полів актуальності.
+const builtDraft = { months_to_payoff: 22, source: "fresh" };
+assert.equal(m.draftPayoffMonth(builtDraft, "2026-12-02"), "2028-09", "щойно побудована — актуальна");
+assert.equal(m.draftPayoffMonth({ ...builtDraft, source: "saved" }, "2026-12-02"), null, "збережена без полів — невідомо");
+assert.equal(m.draftPayoffMonth(null, "2026-12-02"), null);
+assert.equal(`${m.DRAFT_PAYOFF_CAPTION} ${pf.monthNameUk(m.draftPayoffMonth(freshDraft, "2026-12-02"))}`,
+  "Орієнтовно закриття: вересень 2028 р.");
+assert.equal(plain(m.monthlyPaymentChangeText(7746.81, 8580.14)), "Щомісячний платіж: було 7 747 грн, стане 8 580 грн");
+assert.equal(plain(m.monthlyPaymentChangeText(7746.81, 7080.14)), "Щомісячний платіж: було 7 747 грн, стане 7 080 грн");
+assert.equal(m.monthlyPaymentChangeText(null, 8580.14), null, "прийнятого плану немає");
+assert.equal(m.monthlyPaymentChangeText(7746.81, null), null, "сума чернетки невідома");
+
+// --- попередження про зростання щомісячного платежу перед прийняттям ---
+assert.equal(plain(m.paymentIncreaseWarning(7746.81, 8580.14)),
+  "Щомісячний платіж зростає на 833 грн. Переконайся, що це посильно.");
+assert.equal(plain(m.paymentIncreaseWarning(7746.81, 7913.48)),
+  "Щомісячний платіж зростає на 167 грн. Переконайся, що це посильно.");
+assert.equal(m.paymentIncreaseWarning(7746.81, 7746.81), null, "не зростає");
+assert.equal(m.paymentIncreaseWarning(7746.81, 7746.814), null, "різниця менша за копійку");
+assert.equal(m.paymentIncreaseWarning(7746.81, 7080.14), null, "зменшується");
+assert.equal(m.paymentIncreaseWarning(null, 8580.14), null, "чинного плану немає");
+assert.equal(m.paymentIncreaseWarning(7746.81, null), null, "сума чернетки невідома");

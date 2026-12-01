@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
 import api from "../services/api";
+import { importSummaryLines } from "../utils/importSummary";
 
 const CUSTOM_BANK_VALUE = "__custom__";
 
@@ -65,21 +66,16 @@ export default function CsvImport({ onDone }) {
     return (
       <div className="space-y-4 text-center">
         <p className="font-display text-xl text-forest">Готово!</p>
-        <p className="text-sm text-ink/70">
-          Імпортовано {result.created} транзакцій
-          {result.skipped > 0 && `, пропущено ${result.skipped}`}.
-        </p>
-        {result.duplicates_removed > 0 && (
-          <p className="text-sm text-ink/70">
-            З них {result.duplicates_removed} виявилися дублікатами вже наявних транзакцій —
-            видалено автоматично.
+        {importSummaryLines(result).map((line) => (
+          <p key={line} className="text-sm text-ink/70">
+            {line}
           </p>
-        )}
+        ))}
         <button
           onClick={onDone}
           className="w-full rounded-lg bg-gold px-4 py-2.5 font-medium text-ink transition hover:bg-gold-light"
         >
-          Перейти до Dashboard
+          Перейти до огляду
         </button>
       </div>
     );
@@ -209,6 +205,7 @@ export default function CsvImport({ onDone }) {
               onChange={(e) => setCustomBankMfo(e.target.value)}
               className="w-full rounded-lg border border-ink/15 bg-white px-3 py-2 text-sm outline-none focus:border-forest focus:ring-1 focus:ring-forest"
             />
+            <p className="text-xs text-ink/50">МФО — шестизначний код банку; є у виписці або на сайті банку.</p>
           </div>
         )}
 

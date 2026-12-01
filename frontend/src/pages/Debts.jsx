@@ -1,35 +1,55 @@
 import { useState, useEffect, useRef } from "react";
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import api from "../services/api";
 import PlanFact from "../components/PlanFact";
+import {
+  USER_SCROLL_EVENTS,
+  debtsAnchorBar,
+  debtsAnchorTarget,
+  planBuiltNavigation,
+  planBuiltNotice,
+} from "../utils/home";
+import { capacityLink } from "../utils/capacity";
+import useStepCompletion from "../hooks/useStepCompletion";
 import AmountRow, { RowAction } from "../components/ui/AmountRow";
-import { formatMonth, parseExtraInput, responseDetail } from "../utils/affordability";
+import { parseExtraInput, responseDetail } from "../utils/affordability";
 import { formatUah } from "../utils/money";
 import {
+  DRAFT_PAYOFF_CAPTION,
+  DRAFT_PAYOFF_NOTE,
   MATCHES_AVALANCHE_NOTE,
   MATERIALIZE_BUTTON_LABEL,
   NO_SCHEDULE_TOTALS_NOTE,
+  PAYOFF_MONTH_CAPTION,
   STRATEGY_LABELS,
   acceptErrorText,
   acceptedPlanView,
   compareStrategies,
+  currentMinTotal,
   currentMonthPayments,
+  defaultExtraPayment,
   draftDetailsCaption,
+  draftNumbersReplacedNote,
+  draftPayoffMonth,
   draftView,
+  firstMonthHeading,
+  extraInputText,
   isPaidOff,
   materializeAction,
   materializeErrorText,
   materializeTooEarlyText,
+  monthlyPaymentChangeText,
+  paymentIncreaseWarning,
   milpMatchesAvalanche,
   notPaidOffLabel,
   resolveToday,
   versionTotals,
 } from "../utils/debtPlan";
-import { materializeUnresolvedMonth, serverErrorText, unresolvedMonthLabels } from "../utils/planFact";
+import { materializeUnresolvedMonth, monthNameUk, serverErrorText, unresolvedMonthLabels } from "../utils/planFact";
 
-// Калькулятор спроможності: додатковий платіж задає користувач; панель
-// показує лише історію, без прогнозу і без рекомендованої суми.
-const AFFORDABILITY_DEBOUNCE_MS = 500;
-const AFFORDABILITY_MONTHS = 12;
+// Прокрутка до якоря: скільки спроб і з яким кроком, доки секція не стане на місце.
+const ANCHOR_SCROLL_TRIES = 6;
+const ANCHOR_SCROLL_STEP_MS = 250;
 
 // Категорії боргу для користувача; кожна відповідає одному з двох типів, які
 // розрізняють оптимізатори (debt_type: revolving | installment). МФО
@@ -148,15 +168,26 @@ export default function Debts() {
   const [editError, setEditError] = useState(null);
   const [isSavingEdit, setIsSavingEdit] = useState(false);
 
-  const [extraInput, setExtraInput] = useState("0");
+  // ?extra= з адреси (повернення зі «Спроможності») — початкове значення поля; тоді
+  // значення за замовчуванням його не перезаписує.
+  const [searchParams] = useSearchParams();
+  const extraParam = searchParams.get("extra");
+  const extraFromUrl = extraParam !== null && parseExtraInput(extraParam).value !== null;
+  const [extraInput, setExtraInput] = useState(extraFromUrl ? extraParam : "0");
+  // Поки користувач не редагував поле, воно тримає значення за замовчуванням (defaultExtraPayment).
+  const extraTouched = useRef(extraFromUrl);
+  const { complete, skip, step } = useStepCompletion();
+  const [declaredNone, setDeclaredNone] = useState(false);
+  const [declareError, setDeclareError] = useState(null);
   const extra = parseExtraInput(extraInput);
-  const [affordability, setAffordability] = useState(null);
-  const [affordabilityError, setAffordabilityError] = useState(null);
-  const [isAffordabilityLoading, setIsAffordabilityLoading] = useState(false);
 
   const [isBuildingPlan, setIsBuildingPlan] = useState(false);
   const buildInFlight = useRef(false);
   const [planBuildError, setPlanBuildError] = useState(null);
+  // Підтвердження після успішної побудови плану (над результатом у «План погашення»).
+  const [planNotice, setPlanNotice] = useState(null);
+  const navigate = useNavigate();
+  const location = useLocation();
 
   // Прийнята версія плану (GET /debt/plan/active); null — прийнятого плану немає.
   const [active, setActive] = useState(null);
@@ -183,6 +214,7 @@ export default function Debts() {
   const today = resolveToday(serverToday);
 
   async function loadAll() {
+    setPlanNotice(null);
     setIsLoading(true);
     const [debtsRes, planRes, activeRes, todayRes] = await Promise.allSettled([
       api.get("/debt"),
@@ -217,6 +249,15 @@ export default function Debts() {
     loadAll();
   }, []);
 
+  // Додатковий платіж за замовчуванням: «Разом» прийнятого плану мінус обов'язкові платежі з поточним
+  // складом боргів; перераховується після змін боргів, доки поле не редагували.
+  useEffect(() => {
+    if (extraTouched.current) return;
+    const shown = acceptedPlanView(active, today)?.shown;
+    const value = defaultExtraPayment(versionTotals(shown).total, currentMinTotal(debts));
+    if (value !== null) setExtraInput(extraInputText(value));
+  }, [active, debts, today]);
+
   // Прийняти поточну чернетку; прийнятий план до цього лишається чинним.
   async function handleAccept() {
     if (acceptInFlight.current || !plan?.plan_id) return;
@@ -228,6 +269,7 @@ export default function Debts() {
       setMaterializeError(null);
       setUnresolvedMonth(null);
       await reloadActive();
+      complete();
     } catch (err) {
       setAcceptError(acceptErrorText(err.response?.status, responseDetail(err)));
     } finally {
@@ -299,40 +341,6 @@ export default function Debts() {
     if (unresolvedMonth) setPlanFactFocus({ month: unresolvedMonth, nonce: Date.now() });
   }
 
-  // Історична спроможність: лише при валідній сумі, з debounce; попередній
-  // запит скасовується, тож у мережу йде тільки останнє значення.
-  useEffect(() => {
-    if (extra.value === null) {
-      setAffordability(null);
-      setAffordabilityError(null);
-      return undefined;
-    }
-    const controller = new AbortController();
-    const timer = setTimeout(async () => {
-      setIsAffordabilityLoading(true);
-      setAffordabilityError(null);
-      try {
-        const res = await api.get("/debt/affordability", {
-          params: { extra: extra.value, months: AFFORDABILITY_MONTHS },
-          signal: controller.signal,
-        });
-        setAffordability(res.data);
-      } catch (err) {
-        if (controller.signal.aborted) return;
-        setAffordability(null);
-        setAffordabilityError(
-          responseDetail(err) || "Не вдалося отримати історію: сервер недоступний або сталася помилка."
-        );
-      } finally {
-        if (!controller.signal.aborted) setIsAffordabilityLoading(false);
-      }
-    }, AFFORDABILITY_DEBOUNCE_MS);
-    return () => {
-      clearTimeout(timer);
-      controller.abort();
-    };
-  }, [extra.value]);
-
   async function handleAddDebt(e) {
     e.preventDefault();
     const selectedCategory = DEBT_CATEGORIES.find((c) => c.id === form.category);
@@ -346,6 +354,7 @@ export default function Debts() {
       await api.post("/debt", payload);
       setForm(emptyForm);
       await loadAll();
+      complete();
     } catch (err) {
       const { fields, general } = splitServerErrors(err, "Не вдалося додати борг");
       setFormErrors(fields);
@@ -416,12 +425,16 @@ export default function Debts() {
     buildInFlight.current = true;
     setIsBuildingPlan(true);
     setPlanBuildError(null);
+    setPlanNotice(null);
     try {
       const res = await api.post("/debt/optimize", { extra_monthly_uah: extra.value });
       setPlan({ ...res.data, source: "fresh" });
       setPlanError(false);
       setAcceptError(null);
       setShowFullSchedule(false);
+      setPlanNotice(planBuiltNotice(res.data));
+      // Прокрутка до результату — тим самим механізмом якорів (#plan з чернеткою → «План погашення»).
+      navigate(planBuiltNavigation(location.search), { replace: true, state: location.state });
     } catch (err) {
       const status = err.response?.status;
       const detail = responseDetail(err);
@@ -444,6 +457,73 @@ export default function Debts() {
     }
   }
 
+  // «У мене немає боргів»: рішення кроку debts (declared_none).
+  async function handleDeclareNone() {
+    setDeclareError(null);
+    try {
+      await skip("debts", "declared_none");
+      setDeclaredNone(true);
+    } catch {
+      setDeclareError("Не вдалося зберегти. Спробуй ще раз.");
+    }
+  }
+
+  // Розгортає форму додавання боргу, прокручує до неї й ставить фокус у поле «Назва».
+  function openAddDebtForm() {
+    const details = document.getElementById("add-debt");
+    if (details) {
+      details.open = true;
+      details.scrollIntoView?.({ block: "start" });
+    }
+    document.getElementById("debt-name")?.focus({ preventScroll: true });
+  }
+
+  // ?add=1: форма додавання боргу розгорнута, у полі «Назва» — фокус.
+  const addRequested = searchParams.get("add") === "1";
+  useEffect(() => {
+    if (isLoading || !addRequested) return;
+    openAddDebtForm();
+  }, [isLoading, addRequested]);
+
+  // Якір у адресі (#plan, #plan-fact, #add-debt; #plan без чернетки — до побудови плану): після завантаження секція
+  // розгортається, якщо згорнута, і прокручується до верху екрана. Блоки вище
+  // ще можуть дозавантажуватися й зсувати сторінку, тож прокрутка повторюється,
+  // доки положення секції не стабілізується (до ~1,5 с). Перша дія користувача
+  // (коліщатко, дотик, клавіша, клік) повтори скасовує.
+  useEffect(() => {
+    if (isLoading) return undefined;
+    const id = debtsAnchorTarget(location.hash, Boolean(plan) && !planError);
+    if (!id) return undefined;
+    let tries = 0;
+    let timer = null;
+    const stop = () => {
+      clearTimeout(timer);
+      timer = null;
+      tries = ANCHOR_SCROLL_TRIES;
+    };
+    const scroll = () => {
+      const el = document.getElementById(id);
+      if (el) {
+        if (el.tagName === "DETAILS" && tries === 0) el.open = true;
+        if (Math.abs(el.getBoundingClientRect().top) > 20) el.scrollIntoView?.({ block: "start" });
+      }
+      tries += 1;
+      if (tries < ANCHOR_SCROLL_TRIES) timer = setTimeout(scroll, ANCHOR_SCROLL_STEP_MS);
+    };
+    for (const type of USER_SCROLL_EVENTS) window.addEventListener(type, stop, { passive: true });
+    scroll();
+    return () => {
+      stop();
+      for (const type of USER_SCROLL_EVENTS) window.removeEventListener(type, stop);
+    };
+  }, [isLoading, location.hash, location.key]);
+
+  // Кнопка «Внести платіж» біля заголовка: прокрутка до форми платежу в «План і факт» і фокус на виборі боргу.
+  function goToPaymentForm() {
+    document.getElementById("payment-form")?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+    document.getElementById("payment-debt")?.focus({ preventScroll: true });
+  }
+
   if (isLoading) {
     return <p className="text-ink/50">Завантаження...</p>;
   }
@@ -454,22 +534,76 @@ export default function Debts() {
   const acceptedPayments = acceptedView ? currentMonthPayments(acceptedView.shown, today) : null;
   const draftBlock = draftView(planError ? null : plan, active);
   const materializeState = materializeAction(active, today);
-  // Числа чернетки ховаються, якщо змінився склад боргів; «Скільки платити цього місяця»
-  // з чернетки — лише коли прийнятий план не показує свого розкладу за поточний місяць.
+  // Числа чернетки ховаються, якщо змінився склад боргів; перший місяць розрахунку
+  // («Скільки платити в перший місяць плану») — лише коли прийнятий план не показує
+  // свого запису розкладу на поточний місяць.
   const showDraftNumbers = !draftBlock || draftBlock.showNumbers;
   const showDraftThisMonth = showDraftNumbers && (draftBlock || !acceptedPayments);
+  // Прийнятий план перераховано від фактичних залишків — строк, переплата й порівняння чернетки не показуються.
+  const draftNumbersNote = draftNumbersReplacedNote(planError ? null : plan, active);
 
   return (
     <div className="space-y-6">
-      <h1 className="font-display text-2xl font-semibold text-forest">Борги</h1>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="font-display text-2xl font-semibold text-forest">Борги</h1>
+        {active && debts.length > 0 && (
+          <button
+            type="button"
+            onClick={goToPaymentForm}
+            className={`rounded-lg bg-forest px-4 py-2 text-sm font-medium text-paper transition hover:bg-forest-light ${
+              step === "enter_payments" || step === "pay_due" ? "ring-4 ring-gold/60" : ""
+            }`}
+          >
+            Внести платіж
+          </button>
+        )}
+      </div>
+
+      {/* Смуга якорів: перехід до блоків тим самим механізмом прокрутки за хешем */}
+      <nav aria-label="Розділи сторінки" className="flex flex-wrap gap-2">
+        {debtsAnchorBar(Boolean(active)).map((item) => (
+          <Link
+            key={item.hash}
+            to={{ search: location.search, hash: item.hash }}
+            state={location.state}
+            replace
+            className={`rounded-full border px-3 py-1 text-sm transition hover:border-forest hover:text-forest ${
+              location.hash === item.hash ? "border-forest text-forest" : "border-ink/15 text-ink/70"
+            }`}
+          >
+            {item.label}
+          </Link>
+        ))}
+      </nav>
 
       {/* Список активних боргів */}
-      <section className="rounded-xl border border-ink/10 bg-white p-5">
-        <h2 className="mb-4 text-sm font-medium uppercase tracking-wide text-ink/50">
-          Активні борги
-        </h2>
+      <section id="debts-list" className="scroll-mt-4 rounded-xl border border-ink/10 bg-white p-5">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-medium uppercase tracking-wide text-ink/50">Активні борги</h2>
+          <button
+            type="button"
+            onClick={openAddDebtForm}
+            className="rounded-lg border border-forest/40 px-3 py-1.5 text-sm font-medium text-forest transition hover:bg-forest/5"
+          >
+            + Додати борг
+          </button>
+        </div>
         {debts.length === 0 ? (
-          <p className="text-sm text-ink/60">Ще немає жодного боргу.</p>
+          <div className="space-y-2">
+            <p className="text-sm text-ink/60">Ще немає жодного боргу.</p>
+            {declaredNone ? (
+              <p className="text-sm text-ink/60">Збережено: боргів немає. Якщо з'являться, додай їх нижче.</p>
+            ) : (
+              <button
+                type="button"
+                onClick={handleDeclareNone}
+                className="text-sm font-medium text-forest underline decoration-forest/30 underline-offset-2"
+              >
+                У мене немає боргів
+              </button>
+            )}
+            {declareError && <p className="text-sm text-brick">{declareError}</p>}
+          </div>
         ) : (
           <div className="space-y-3">
             {debts.map((d) =>
@@ -535,16 +669,25 @@ export default function Debts() {
         )}
       </section>
 
-      {/* Додатковий платіж і історична спроможність */}
-      <section className="rounded-xl border border-ink/10 bg-white p-5">
+      {/* Побудова плану з додатковим платежем; історична спроможність — на /capacity */}
+      <section id="plan-build" className="scroll-mt-4 rounded-xl border border-ink/10 bg-white p-5">
         <h2 className="mb-4 text-sm font-medium uppercase tracking-wide text-ink/50">
-          Додатковий платіж
+          Побудувати план
         </h2>
         <label className="block text-sm font-medium text-ink" htmlFor="extra-payment">
-          Додатковий платіж на місяць, грн
+          Додатковий платіж для нового плану, грн
         </label>
         <p className="mb-1 text-xs text-ink/50">
-          Понад обов'язкові платежі за всіма боргами. 0 — лише обов'язкові платежі.
+          {EXTRA_PAYMENT_HINT}
+          {acceptedView?.shown.extra_monthly != null && (
+            <> У прийнятому плані зараз: {formatUah(acceptedView.shown.extra_monthly)}.</>
+          )}
+          {versionTotals(acceptedView?.shown).total != null && (
+            <>
+              {" "}За замовчуванням сума така, щоб «Разом на місяць» лишився{" "}
+              {formatUah(versionTotals(acceptedView.shown).total)}, як у прийнятому плані.
+            </>
+          )}
         </p>
         <div className="flex flex-wrap items-start gap-2">
           <input
@@ -552,7 +695,10 @@ export default function Debts() {
             type="text"
             inputMode="decimal"
             value={extraInput}
-            onChange={(e) => setExtraInput(e.target.value)}
+            onChange={(e) => {
+              extraTouched.current = true;
+              setExtraInput(e.target.value);
+            }}
             aria-invalid={extra.error ? "true" : "false"}
             className="w-48 rounded-lg border border-ink/15 bg-white px-3 py-2 font-mono outline-none focus:border-forest focus:ring-1 focus:ring-forest"
           />
@@ -577,29 +723,24 @@ export default function Debts() {
           </div>
         )}
 
-        <div className="mt-5 rounded-lg border border-ink/10 p-4">
-          <h3 className="mb-2 text-sm font-medium text-ink">Історична спроможність</h3>
-          {extra.value === null ? (
-            <p className="text-xs text-ink/50">Вкажи коректну суму, щоб побачити історію.</p>
-          ) : isAffordabilityLoading && !affordability ? (
-            <p className="text-xs text-ink/50">Завантаження...</p>
-          ) : affordabilityError ? (
-            <p className="text-sm text-brick">{affordabilityError}</p>
-          ) : affordability ? (
-            <AffordabilityPanel data={affordability} extraValue={extra.value} />
-          ) : null}
-        </div>
+        <Link
+          to={capacityLink(extraInput)}
+          className="mt-5 inline-block text-sm font-medium text-forest underline decoration-forest/30 underline-offset-2"
+        >
+          Історична спроможність →
+        </Link>
       </section>
 
-      {/* Форма додавання боргу */}
-      <section id="add-debt" className="rounded-xl border border-ink/10 bg-white p-5">
-        <h2 className="mb-4 text-sm font-medium uppercase tracking-wide text-ink/50">
+      {/* Форма додавання боргу; згорнута, коли борги вже є */}
+      <details id="add-debt" open={debts.length === 0} className="scroll-mt-4 rounded-xl border border-ink/10 bg-white p-5">
+        <summary className="cursor-pointer text-sm font-medium uppercase tracking-wide text-ink/50">
           Додати борг
-        </h2>
-        <form onSubmit={handleAddDebt} noValidate className="space-y-3">
+        </summary>
+        <form onSubmit={handleAddDebt} noValidate className="mt-4 space-y-3">
           <div>
             <label className="mb-1 block text-sm font-medium text-ink">Назва</label>
             <input
+              id="debt-name"
               type="text"
               required
               value={form.name}
@@ -631,6 +772,7 @@ export default function Debts() {
               ))}
             </select>
             <FieldError text={formErrors.debt_type} />
+            {form.category === "mfo" && <p className="mt-1 text-xs text-ink/50">{MFO_DEFINITION}</p>}
           </div>
 
           {selectedCategoryObj.id === "other" && (
@@ -712,13 +854,18 @@ export default function Debts() {
             {isSubmitting ? "Додаємо..." : "Додати борг"}
           </button>
         </form>
-      </section>
+      </details>
 
       {/* Повний план погашення */}
-      <section className="rounded-xl border border-ink/10 bg-white p-5">
+      <section id="plan" className="scroll-mt-4 rounded-xl border border-ink/10 bg-white p-5">
         <h2 className="mb-4 text-sm font-medium uppercase tracking-wide text-ink/50">
           План погашення
         </h2>
+        {planNotice && (
+          <p role="status" className="mb-4 rounded-lg bg-forest/10 px-3 py-2 text-sm text-forest">
+            {planNotice}
+          </p>
+        )}
 
         {!active && planError ? (
           <p className="text-sm text-ink/60">
@@ -739,15 +886,25 @@ export default function Debts() {
                   <p className="text-xs text-ink/50">{NO_SCHEDULE_TOTALS_NOTE}</p>
                 )}
                 {acceptedView.shown.materialized && acceptedView.shown.months_to_payoff ? (
-                  <p className="text-xs text-ink/60">
-                    Місяців до погашення: <span className="font-mono">{acceptedView.shown.months_to_payoff}</span> •
-                    Переплата за планом:{" "}
-                    <span className="whitespace-nowrap font-mono">{formatUah(acceptedView.shown.total_interest)}</span>
-                  </p>
+                  <>
+                    {monthNameUk(acceptedView.shown.payoff_month) && (
+                      <p className="text-ink/80">
+                        {PAYOFF_MONTH_CAPTION}{" "}
+                        <span className="whitespace-nowrap font-medium text-forest">
+                          {monthNameUk(acceptedView.shown.payoff_month)}
+                        </span>
+                      </p>
+                    )}
+                    <p className="text-xs text-ink/60">
+                      Місяців до погашення: <span className="font-mono">{acceptedView.shown.months_to_payoff}</span> •
+                      Переплата за планом:{" "}
+                      <span className="whitespace-nowrap font-mono">{formatUah(acceptedView.shown.total_interest)}</span>
+                    </p>
+                  </>
                 ) : null}
                 {acceptedPayments?.length > 0 && (
                   <div className="space-y-2 pt-1">
-                    <p className="text-xs text-ink/50">Скільки платити цього місяця</p>
+                    <p className="text-xs text-ink/50">{firstMonthHeading(acceptedPayments)}</p>
                     {acceptedPayments.map((d) => (
                       <PaymentRow key={d.debt_id} name={d.name} payment={d.payment} remaining={d.closing} />
                     ))}
@@ -816,6 +973,28 @@ export default function Debts() {
                   </p>
                 ))}
                 <MonthlyTotals totals={draftBlock.totals} />
+                {monthNameUk(draftPayoffMonth(plan, today)) && (
+                  <div>
+                    <p className="text-ink/80">
+                      {DRAFT_PAYOFF_CAPTION}{" "}
+                      <span className="whitespace-nowrap font-medium text-forest">
+                        {monthNameUk(draftPayoffMonth(plan, today))}
+                      </span>
+                    </p>
+                    <p className="text-xs text-ink/50">{DRAFT_PAYOFF_NOTE}</p>
+                  </div>
+                )}
+                {monthlyPaymentChangeText(versionTotals(acceptedView?.shown).total, draftBlock.totals.total) && (
+                  <p className="text-ink/80">
+                    {monthlyPaymentChangeText(versionTotals(acceptedView?.shown).total, draftBlock.totals.total)}
+                  </p>
+                )}
+                {draftBlock.canAccept &&
+                  paymentIncreaseWarning(versionTotals(acceptedView?.shown).total, draftBlock.totals.total) && (
+                    <p className="rounded-lg bg-gold/15 px-3 py-2 text-ink/80">
+                      {paymentIncreaseWarning(versionTotals(acceptedView?.shown).total, draftBlock.totals.total)}
+                    </p>
+                  )}
                 {draftBlock.canAccept && (
                   <button
                     onClick={handleAccept}
@@ -839,6 +1018,8 @@ export default function Debts() {
                 {plan.plan_note && (
                   <p className="rounded-lg bg-gold/15 px-3 py-2 text-sm text-ink/80">{plan.plan_note}</p>
                 )}
+                {draftNumbersNote && <p className="text-xs text-ink/60">{draftNumbersNote}</p>}
+                {!draftNumbersNote && (
                 <div className="flex items-baseline justify-between border-b border-ink/10 pb-4">
                   <div>
                     <p className="text-xs text-ink/50">
@@ -868,10 +1049,12 @@ export default function Debts() {
                     </div>
                   ) : null}
                 </div>
+                )}
 
                 {showDraftThisMonth && plan.monthly_schedule?.length > 0 && (
                   <div className="space-y-2 border-b border-ink/10 pb-4">
-                    <p className="text-xs text-ink/50">Скільки платити цього місяця</p>
+                    {/* Розклад з /debt/optimize без календарних місяців: запису на поточний місяць немає. */}
+                    <p className="text-xs text-ink/50">{firstMonthHeading(null)}</p>
                     {Object.entries(plan.monthly_schedule[0].payments)
                       .filter(([, amount]) => amount > 0)
                       .sort((a, b) => b[1] - a[1])
@@ -899,6 +1082,7 @@ export default function Debts() {
 
                     {showFullSchedule && (
                       <div className="space-y-2 pt-1">
+                        <p className="text-xs text-ink/50">{DRAFT_MONTH_ONE_NOTE}</p>
                         {plan.monthly_schedule.slice(1).map((monthEntry) => (
                           <details
                             key={monthEntry.month}
@@ -936,12 +1120,12 @@ export default function Debts() {
                   </div>
                 )}
 
-                {showDraftNumbers && (
-                <div className="space-y-2">
-                  <p className="text-xs text-ink/50">
+                {showDraftNumbers && !draftNumbersNote && (
+                <details className="space-y-2">
+                  <summary className="cursor-pointer text-xs text-ink/50">
                     Порівняння всіх стратегій
                     {draftBlock?.numbersCaption ? ` (${draftBlock.numbersCaption})` : ""}
-                  </p>
+                  </summary>
                   {Object.entries(plan.comparison || {})
                     .sort(compareStrategies)
                     .map(([strategy, data]) => (
@@ -974,7 +1158,7 @@ export default function Debts() {
                         )}
                       </div>
                     ))}
-                </div>
+                </details>
                 )}
               </>
             )}
@@ -984,20 +1168,22 @@ export default function Debts() {
 
       {/* key: після прийняття чи фіксації версії блок завантажується заново. */}
       {active && (
-        <PlanFact
-          key={`${active.version_id}:${active.effective?.version_id}:${active.materialized}`}
-          debts={debts}
-          today={today}
-          onLedgerChange={refreshAfterLedgerChange}
-          focusRequest={planFactFocus}
-          reloadToken={planFactReload}
-        />
+        <div id="plan-fact" className="scroll-mt-4">
+          <PlanFact
+            key={`${active.version_id}:${active.effective?.version_id}:${active.materialized}`}
+            debts={debts}
+            today={today}
+            onLedgerChange={refreshAfterLedgerChange}
+            focusRequest={planFactFocus}
+            reloadToken={planFactReload}
+          />
+        </div>
       )}
     </div>
   );
 }
 
-// Рядок «Скільки платити цього місяця»: борг, плановий платіж і залишок після нього.
+// Рядок блоку «Скільки платити…»: борг, плановий платіж і залишок після нього.
 function PaymentRow({ name, payment, remaining }) {
   return (
     <AmountRow
@@ -1019,7 +1205,11 @@ function MonthlyTotals({ totals }) {
         <p className="font-mono">{formatUah(totals.min)}</p>
       </div>
       <div>
-        <p className="text-xs text-ink/50">Додатковий платіж</p>
+        <p className="text-xs text-ink/50">
+          <span title={EXTRA_PAYMENT_DEFINITION} className="cursor-help underline decoration-dotted underline-offset-2">
+            Додатковий платіж
+          </span>
+        </p>
         <p className="font-mono">{formatUah(totals.extra)}</p>
       </div>
       <div>
@@ -1029,6 +1219,15 @@ function MonthlyTotals({ totals }) {
     </div>
   );
 }
+
+// Нумерація місяців у розкладі чернетки.
+const DRAFT_MONTH_ONE_NOTE = "Місяць 1 — перший місяць після прийняття плану";
+
+// Пояснення термінів біля підписів.
+const EXTRA_PAYMENT_HINT = "Додатковий платіж: сума понад обов'язкові платежі. 0 грн — лише обов'язкові.";
+const EXTRA_PAYMENT_DEFINITION =
+  "Сума понад обов'язкові (мінімальні) платежі, яку ти готовий вносити щомісяця; саме вона прискорює погашення.";
+const MFO_DEFINITION = "МФО — мікрофінансова організація: компанія, що видає швидкі позики під високий відсоток.";
 
 const INPUT_CLASS =
   "w-full rounded-lg border bg-white px-3 py-2 outline-none focus:border-forest focus:ring-1 focus:ring-forest";
@@ -1113,72 +1312,5 @@ function DebtEditFields({ form, setForm, errors }) {
         </>
       )}
     </>
-  );
-}
-
-function AffordabilityPanel({ data, extraValue }) {
-  const hasSummary = data.count_ge_extra !== null && data.count_ge_extra !== undefined;
-  const maxAbs = Math.max(1, ...data.months.map((m) => Math.abs(m.fcf_uah)));
-  return (
-    <div className="space-y-3 text-sm">
-      {data.data_stale && (
-        <p className="rounded-lg bg-gold/15 px-3 py-2 text-xs text-ink/80">
-          ⚠ Дані застарілі: останні повні місяці з транзакціями давно минули — синхронізуй або
-          імпортуй транзакції.
-        </p>
-      )}
-
-      {hasSummary ? (
-        <>
-          <p className="text-ink">
-            У <span className="font-semibold">{data.count_ge_extra}</span> із{" "}
-            <span className="font-semibold">{data.n_months_used}</span> місяців вільний грошовий
-            потік (після обов'язкових платежів) був не менший за {formatUah(extraValue)}.
-          </p>
-          <dl className="grid grid-cols-3 gap-2 text-xs">
-            {[
-              ["Медіана", data.median],
-              ["Мінімум", data.min],
-              ["Максимум", data.max],
-            ].map(([label, value]) => (
-              <div key={label} className="min-w-0">
-                <dt className="text-ink/50">{label}</dt>
-                <dd className="whitespace-nowrap font-mono text-ink">{formatUah(value)}</dd>
-              </div>
-            ))}
-          </dl>
-          <ul className="space-y-1">
-            {data.months.map((m) => {
-              const below = m.fcf_uah < extraValue;
-              return (
-                <li key={m.month} className="flex items-center gap-2 text-xs">
-                  <span className="w-14 shrink-0 font-mono text-ink/60">{formatMonth(m.month)}</span>
-                  <span className="h-2 min-w-0 flex-1 rounded bg-ink/5">
-                    <span
-                      className={`block h-2 rounded ${below ? "bg-brick/60" : "bg-sage/70"}`}
-                      style={{ width: `${(Math.abs(m.fcf_uah) / maxAbs) * 100}%` }}
-                    />
-                  </span>
-                  <span className="shrink-0 whitespace-nowrap text-right font-mono text-ink sm:w-28">
-                    {formatUah(m.fcf_uah)}
-                  </span>
-                  {/* На вузькому екрані — лише позначка, повний підпис з sm. */}
-                  <span
-                    className={`shrink-0 whitespace-nowrap sm:w-28 ${below ? "text-brick" : "text-ink/50"}`}
-                    title={below ? "менше за суму" : "не менше"}
-                  >
-                    <span className="sm:hidden">{below ? "✗" : "✓"}</span>
-                    <span className="hidden sm:inline">{below ? "✗ менше за суму" : "✓ не менше"}</span>
-                  </span>
-                </li>
-              );
-            })}
-          </ul>
-        </>
-      ) : null}
-
-      {data.explanation && <p className="text-xs text-ink/70">{data.explanation}</p>}
-      <p className="text-xs font-medium text-ink/70">{data.disclaimer}</p>
-    </div>
   );
 }

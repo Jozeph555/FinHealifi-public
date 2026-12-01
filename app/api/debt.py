@@ -155,15 +155,18 @@ class DebtResponse(BaseModel):
     min_payment: Optional[float]
     debt_type: str
     is_active: bool
+    # Обов'язковий платіж на сьогодні за debt_rules (те саме правило, що в бюджеті плану); null — борг неактивний.
+    current_min_payment: Optional[float] = None
 
     class Config:
         from_attributes = True
 
 
 def _state_response(state: ledger.DebtState) -> DebtResponse:
-    """Борг з журнальним залишком у форматі відповіді."""
+    """Борг з журнальним залишком і поточним обов'язковим платежем у форматі відповіді."""
     return DebtResponse(id=state.id, name=state.name, balance=state.balance, monthly_rate=state.monthly_rate,
-                        min_payment=state.min_payment, debt_type=state.debt_type, is_active=state.is_active)
+                        min_payment=state.min_payment, debt_type=state.debt_type, is_active=state.is_active,
+                        current_min_payment=_min_payment(state) if state.is_active else None)
 
 
 async def _debt_response(db: AsyncSession, debt: Debt, today: date) -> DebtResponse:
@@ -211,7 +214,9 @@ async def list_debts(
 ):
     """Повертає активні борги користувача; з include_inactive — також погашені.
 
-    balance — залишок на сьогодні з журналу звірок і платежів.
+    balance — залишок на сьогодні з журналу звірок і платежів; current_min_payment —
+    обов'язковий платіж на сьогодні за тим самим правилом, що й бюджет у POST /debt/optimize
+    (null для неактивного боргу).
     """
     today = resolve_today(today)
     query = select(Debt).where(Debt.user_id == current_user.id)
@@ -298,6 +303,28 @@ async def optimize(request: DebtOptimizeRequest):
 
 EXTRA_PAYMENT_MAX_UAH = 10_000_000
 AFFORDABILITY_DISCLAIMER = "Це історичні дані, а не прогноз і не гарантія"
+# Найменше повних місяців історії, з якого показується речення з фактами.
+FACTS_MIN_MONTHS = 3
+
+
+def _months_genitive(n: int) -> str:
+    """«місяця» або «місяців» після «з N»: «з 21 місяця», «з 12 місяців»."""
+    return "місяця" if n % 10 == 1 and n % 100 != 11 else "місяців"
+
+
+def affordability_facts_sentence(result: dict) -> str | None:
+    """Речення з фактами історії: у скількох місяцях вільний потік був від'ємним.
+
+    Повертає None, якщо використано менше FACTS_MIN_MONTHS повних місяців або
+    дані застарілі. Оцінок і порад не містить.
+    """
+    n = result.get("n_months_used") or 0
+    if result.get("data_stale") or n < FACTS_MIN_MONTHS:
+        return None
+    negative = sum(1 for m in result["months"] if m["fcf_uah"] < 0)
+    if negative == 0:
+        return f"У жодному з {n} {_months_genitive(n)} після обов'язкових платежів не було мінусу."
+    return f"У {negative} з {n} {_months_genitive(n)} після обов'язкових платежів лишався мінус."
 
 
 class ExtraPaymentRequest(BaseModel):
@@ -425,12 +452,15 @@ async def affordability(
     прогнозу (_select_window). Повертає, скільки місяців мали потік не менший за
     extra, а також мінімум, максимум, медіану, P25 і P75 (лінійна інтерполяція).
     Якщо повних місяців менше 3 — порожні підсумки з поясненням. Суми в гривнях.
+    facts_sentence — речення про кількість місяців із від'ємним потоком; null,
+    якщо повних місяців менше 3 або дані застарілі.
     """
     result = await historical_free_cash_flow(db, current_user.id, extra, months)
     return {
         **result,
         "historical_not_forecast": True,
         "disclaimer": AFFORDABILITY_DISCLAIMER,
+        "facts_sentence": affordability_facts_sentence(result),
     }
 
 

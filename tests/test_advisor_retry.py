@@ -123,7 +123,7 @@ def test_prompt_has_examples_block_with_four_examples():
         "Приклади тону. Числа в прикладах вигадані, у відповіді використовуй ЛИШЕ числа з контексту."
     )
     assert SYSTEM_PROMPT.endswith(EXAMPLES_BLOCK)
-    for question in ("«Що мені робити?»", "«А якби я платив ще 1 500?»", "«Які в мене заощадження?»",
+    for question in ("«Що мені робити?»", "«А якби платити ще 1 500?»", "«Які в мене заощадження?»",
                      "«Як вигідно інвестувати в акції?»"):
         assert f"Запитання: {question}" in EXAMPLES_BLOCK
     assert EXAMPLES_BLOCK.count("Відповідь:") == 4

@@ -1,0 +1,5 @@
+# Залежності для розробки й тестів поверх requirements.txt.
+-r requirements.txt
+
+# Вимір покриття тестами: pytest --cov=app --cov-branch
+pytest-cov==7.1.0

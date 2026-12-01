@@ -4,8 +4,9 @@
 Речення «За внесеними платежами …» відсутнє, коли чинна версія побудована від
 фактичних залишків (month_start_actual) і її закритих місяців ще немає, і
 повертається, коли такий місяць є. Речення порівняння з попередньою версією
-містить дати стартових залишків обох розрахунків і різниці закриття й
-переплати, обчислені бекендом. Число з відповіді, якого немає в контексті чи
+містить дати стартових залишків обох розрахунків і різницю закриття; переплати
+порівнюються лише для версій від залишків на ту саму дату, інакше замість них —
+речення про непорівнянність. Число з відповіді, якого немає в контексті чи
 питанні, — порушення: одна повторна генерація, а за повторного порушення —
 детерміновані речення контексту для категорії питання.
 «Сьогодні» — підміна app.services.debt_ledger.today_kyiv; Claude API підмінено.
@@ -103,7 +104,62 @@ async def test_outcome_sentence_kept_for_acceptance_balances_version(db_session,
 
 # --- 2. порівняння версій ----------------------------------------------------------------------
 
-async def test_previous_plan_sentence_has_start_dates_and_deltas(db_session, real_user, clock):
+NOT_COMPARABLE = "Переплати версій не порівнюються: вони рахуються від різних дат і залишків."
+_INTEREST_DELTA = ("переплата на ", "переплата та сама", "менша", "більша")
+
+
+def _closing_shift_text(prev_payoff, current_payoff) -> str:
+    shift = (current_payoff.year - prev_payoff.year) * 12 + current_payoff.month - prev_payoff.month
+    if shift == 0:
+        return "закриття в тому самому місяці"
+    return f"закриття на {abs(shift)} міс. {'пізніше' if shift > 0 else 'раніше'}"
+
+
+async def _versions_from_october_and_december(db_session, user, clock):
+    """Версія 1 прийнята 01.10, жовтень і листопад — «платежів не було», версія 2 від залишків на 01.12."""
+    clock["today"] = date(2026, 10, 1)
+    for request in (
+        DebtCreateRequest(name="Картка", balance=10000.0, monthly_rate=0.04, debt_type="revolving"),
+        DebtCreateRequest(name="Розстрочка", balance=6000.0, monthly_rate=0.02, debt_type="installment",
+                          min_payment=500.0),
+    ):
+        await create_debt(request, current_user=user, db=db_session, today=clock["today"])
+    v1 = await _accept(db_session, user, 1000.0, clock["today"])
+    clock["today"] = date(2026, 11, 20)
+    v2 = await _accept(db_session, user, 1000.0, clock["today"])
+    clock["today"] = date(2026, 12, 2)
+    for month in (date(2026, 10, 1), date(2026, 11, 1)):
+        db_session.add(DebtPlanMonth(user_id=user.id, month=month, no_payments_confirmed=True))
+    await db_session.commit()
+    v2, created = await versions_service.materialize(db_session, user.id, force=True, today=clock["today"])
+    assert created
+    return v1, v2
+
+
+async def test_previous_plan_with_different_start_dates_does_not_compare_interest(db_session, real_user, clock):
+    """Версії від 1 жовтня і 1 грудня: дати старту й закриття, зсув і речення про непорівнянність, без переплат."""
+    v1, v2 = await _versions_from_october_and_december(db_session, real_user, clock)
+    context = await build_advisor_context(real_user.id, session=db_session)
+    sentence = next(s for s in context["sentences"] if s.startswith("Попередній план"))
+
+    assert sentence == (
+        "Попередній план (діяв з 1 жовтня 2026) рахувався від залишків на 1 жовтня 2026 р.: "
+        f"закриття — {ledger.month_name(_payoff(v1))}; "
+        f"чинний рахується від залишків на 1 грудня 2026 р.: закриття — {ledger.month_name(_payoff(v2))}; "
+        f"у чинному {_closing_shift_text(_payoff(v1), _payoff(v2))}. {NOT_COMPARABLE}"
+    )
+    for fragment in _INTEREST_DELTA:
+        assert fragment not in sentence, fragment
+    v1_interest = format_uah(ledger.kop_to_uah(v1.total_interest_kop))
+    delta = format_uah(abs(whole_uah(v2.total_interest_kop) - whole_uah(v1.total_interest_kop)))
+    text = "\n".join(context["sentences"])
+    assert f"{v1_interest} грн" not in text
+    assert f"на {delta} грн менша" not in text and f"на {delta} грн більша" not in text
+    assert context["fallback_sentences"]["previous_plan"] == [sentence]
+
+
+async def test_previous_plan_sentence_has_start_dates_and_shift(db_session, real_user, clock):
+    """Версія від залишків на 14 листопада і версія від 1 грудня: дати різні, переплати не порівнюються."""
     v1, v2 = await _two_versions(db_session, real_user, clock)
     sentences = (await build_advisor_context(real_user.id, session=db_session))["sentences"]
     sentence = next(s for s in sentences if s.startswith("Попередній план"))
@@ -111,46 +167,52 @@ async def test_previous_plan_sentence_has_start_dates_and_deltas(db_session, rea
     assert "рахувався від залишків на 14 листопада 2026 р." in sentence
     assert "рахується від залишків на 1 грудня 2026 р." in sentence
     assert f"закриття — {ledger.month_name(_payoff(v1))}" in sentence
-    assert f"переплата {format_uah(ledger.kop_to_uah(v1.total_interest_kop))} грн" in sentence
-    assert f"переплата {format_uah(ledger.kop_to_uah(v2.total_interest_kop))} грн" in sentence
-
-    shift = (_payoff(v2).year - _payoff(v1).year) * 12 + _payoff(v2).month - _payoff(v1).month
-    if shift == 0:
-        assert "закриття в тому самому місяці" in sentence
-    else:
-        word = "пізніше" if shift > 0 else "раніше"
-        assert f"закриття на {abs(shift)} міс. {word}" in sentence
-    diff = whole_uah(v2.total_interest_kop) - whole_uah(v1.total_interest_kop)
-    if diff == 0:
-        assert "переплата та сама" in sentence
-    else:
-        word = "більша" if diff > 0 else "менша"
-        assert f"переплата на {format_uah(abs(diff))} грн {word}" in sentence
+    assert f"закриття — {ledger.month_name(_payoff(v2))}" in sentence
+    assert f"у чинному {_closing_shift_text(_payoff(v1), _payoff(v2))}." in sentence
+    assert sentence.endswith(NOT_COMPARABLE)
+    for fragment in _INTEREST_DELTA:
+        assert fragment not in sentence, fragment
     assert "через" not in sentence and "пропуск" not in sentence
-    assert sentence.count(".") >= 1 and sentence.endswith(".")
 
 
-def test_previous_plan_sentence_unit_deltas():
+def _version(no, start_kind, accepted_on, effective_from, months, interest_kop):
+    return SimpleNamespace(id=f"v{no}", version_no=no, start_kind=start_kind, accepted_on=accepted_on,
+                           effective_from=effective_from, effective_to=None, materialized_at=True,
+                           months_to_payoff=months, total_interest_kop=interest_kop, status="accepted")
+
+
+def test_previous_plan_sentence_unit_different_start_dates():
     from app.services.advisor_context import _previous_version_sentence
 
-    def version(no, start_kind, accepted_on, effective_from, months, interest_kop):
-        return SimpleNamespace(id=f"v{no}", version_no=no, start_kind=start_kind, accepted_on=accepted_on,
-                               effective_from=effective_from, effective_to=None, materialized_at=True,
-                               months_to_payoff=months, total_interest_kop=interest_kop, status="accepted")
-
-    prev = version(1, "acceptance_balances", date(2026, 11, 5), date(2026, 11, 1), 23, 5_000_000)
-    current = version(2, "month_start_actual", date(2026, 11, 20), date(2026, 12, 1), 22, 4_870_000)
+    prev = _version(1, "acceptance_balances", date(2026, 11, 5), date(2026, 11, 1), 23, 5_000_000)
     prev.effective_to = date(2026, 12, 1)
+    current = _version(2, "month_start_actual", date(2026, 11, 20), date(2026, 12, 1), 22, 4_870_000)
+    assert _previous_version_sentence([prev, current], current) == (
+        "Попередній план (діяв з 1 листопада 2026) рахувався від залишків на 5 листопада 2026 р.: "
+        "закриття — вересень 2028 р.; "
+        "чинний рахується від залишків на 1 грудня 2026 р.: закриття — вересень 2028 р.; "
+        f"у чинному закриття в тому самому місяці. {NOT_COMPARABLE}"
+    )
+    later = _version(2, "month_start_actual", date(2026, 11, 20), date(2026, 12, 1), 24, 5_084_049)
+    assert _previous_version_sentence([prev, later], later).endswith(
+        f"у чинному закриття на 2 міс. пізніше. {NOT_COMPARABLE}")
+
+
+def test_previous_plan_sentence_unit_same_start_date_keeps_interest_delta():
+    """Обидві версії від залишків на ту саму дату (5 листопада): порівняння переплат лишається."""
+    from app.services.advisor_context import _previous_version_sentence
+
+    prev = _version(1, "acceptance_balances", date(2026, 11, 5), date(2026, 11, 1), 23, 5_000_000)
+    prev.effective_to = date(2026, 12, 1)
+    current = _version(2, "acceptance_balances", date(2026, 11, 5), date(2026, 12, 1), 22, 4_870_000)
     sentence = _previous_version_sentence([prev, current], current)
     assert sentence == (
         "Попередній план (діяв з 1 листопада 2026) рахувався від залишків на 5 листопада 2026 р.: "
         "закриття — вересень 2028 р., переплата 50 000 грн; "
-        "чинний рахується від залишків на 1 грудня 2026 р.: закриття — вересень 2028 р., переплата 48 700 грн; "
+        "чинний рахується від залишків на 5 листопада 2026 р.: закриття — вересень 2028 р., переплата 48 700 грн; "
         "у чинному закриття в тому самому місяці, переплата на 1 300 грн менша."
     )
-    later = version(2, "month_start_actual", date(2026, 11, 20), date(2026, 12, 1), 24, 5_084_049)
-    sentence = _previous_version_sentence([prev, later], later)
-    assert sentence.endswith("у чинному закриття на 2 міс. пізніше, переплата на 840 грн більша.")
+    assert NOT_COMPARABLE not in sentence
 
 
 # --- 3. блокуюча перевірка чисел ---------------------------------------------------------------

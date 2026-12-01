@@ -8,6 +8,7 @@ sync.run_periodic_sync і перевірки токена в mono.start_sync.
 """
 import time
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 import pytest
@@ -17,9 +18,10 @@ from sqlalchemy import select
 import app.services.sync as sync_module
 from app.core.security import encrypt_token
 from app.models.account import Account
+from app.models.sync_job import SyncJob
 from app.models.transaction import Transaction
 from app.services.monobank import CHUNK_SECONDS, INCREMENTAL_SYNC_OVERLAP_SECONDS, compute_chunks_since
-from app.services.sync import run_periodic_sync
+from app.services.sync import run_periodic_sync, run_sync_job
 from app.api.mono import start_sync, SyncStartRequest
 
 
@@ -42,7 +44,8 @@ def _skip_rate_limit_sleep(monkeypatch):
     monkeypatch.setattr(sync_module.asyncio, "sleep", _noop_sleep)
 
 
-async def _make_account(db_session, user_id, token=None, encrypted_token=None, last_synced_at=None):
+async def _make_account(db_session, user_id, token=None, encrypted_token=None, last_synced_at=None,
+                        currency_code="980"):
     account = Account(
         id=f"acc-{uuid.uuid4()}",
         user_id=user_id,
@@ -50,6 +53,7 @@ async def _make_account(db_session, user_id, token=None, encrypted_token=None, l
         mono_token_encrypted=encrypted_token or encrypt_token(token or f"tok-{uuid.uuid4()}"),
         bank_name="monobank",
         last_synced_at=last_synced_at,
+        currency_code=currency_code,
     )
     db_session.add(account)
     await db_session.flush()
@@ -229,3 +233,70 @@ async def test_start_sync_allows_accounts_from_same_token(db_session, real_user)
         db=db_session,
     )
     assert result["status"] == "pending"
+
+
+# --- лише гривневі рахунки ------------------------------------------------------
+
+def _fake_statement(calls):
+    async def fake_get_statement_chunk(token, account_id, start, end):
+        calls.append(account_id)
+        return [_fake_chunk_response(account_id)]
+    return fake_get_statement_chunk
+
+
+async def _transactions_of(db_session, account_id):
+    return (
+        await db_session.execute(select(Transaction).where(Transaction.account_id == account_id))
+    ).scalars().all()
+
+
+async def test_run_periodic_sync_skips_non_uah_accounts(db_session, real_user, monkeypatch):
+    uah = await _make_account(db_session, real_user.id)
+    usd = await _make_account(db_session, real_user.id, currency_code="840")
+    no_code = await _make_account(db_session, real_user.id, currency_code=None)
+    calls = []
+    monkeypatch.setattr(sync_module, "get_statement_chunk", _fake_statement(calls))
+
+    await run_periodic_sync(session=db_session)
+
+    assert uah.id in calls
+    assert usd.id not in calls and no_code.id not in calls
+    assert len(await _transactions_of(db_session, uah.id)) == 1
+    assert await _transactions_of(db_session, usd.id) == []
+    assert await _transactions_of(db_session, no_code.id) == []
+    await db_session.refresh(usd)
+    assert usd.last_synced_at is None and usd.last_sync_status is None
+
+
+async def test_run_sync_job_skips_non_uah_accounts(db_session, real_user, monkeypatch):
+    token = f"tok-{uuid.uuid4()}"
+    encrypted = encrypt_token(token)
+    uah = await _make_account(db_session, real_user.id, encrypted_token=encrypted)
+    usd = await _make_account(db_session, real_user.id, encrypted_token=encrypted, currency_code="840")
+    eur = await _make_account(db_session, real_user.id, encrypted_token=encrypted, currency_code="978")
+    job = SyncJob(id=str(uuid.uuid4()), user_id=real_user.id, account_ids=[usd.id, uah.id, eur.id],
+                  status="pending")
+    db_session.add(job)
+    await db_session.flush()
+
+    calls = []
+    monkeypatch.setattr(sync_module, "get_statement_chunk", _fake_statement(calls))
+
+    # run_sync_job відкриває власні сесії; тут вони — сесія тесту в межах SAVEPOINT.
+    @asynccontextmanager
+    async def test_session():
+        yield db_session
+
+    monkeypatch.setattr(sync_module, "AsyncSessionLocal", test_session)
+
+    await run_sync_job(job.id, real_user.id, encrypted, months=1)
+
+    assert set(calls) == {uah.id}
+    assert len(await _transactions_of(db_session, uah.id)) >= 1
+    assert await _transactions_of(db_session, usd.id) == []
+    assert await _transactions_of(db_session, eur.id) == []
+    await db_session.refresh(job)
+    assert job.status == "completed"
+    assert job.chunks_total == job.chunks_done == len(calls)
+    await db_session.refresh(usd)
+    assert usd.last_synced_at is None and usd.last_sync_status is None

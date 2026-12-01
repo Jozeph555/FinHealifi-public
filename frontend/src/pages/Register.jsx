@@ -28,8 +28,8 @@ export default function Register() {
     setIsSubmitting(true);
     try {
       await register(email, password);
-      // Новий користувач без даних — одразу на онбординг, не dashboard
-      navigate("/onboarding");
+      // Новий користувач — на головну: там кроки знайомства.
+      navigate("/");
     } catch (err) {
       setError(err.response?.data?.detail || "Не вдалося зареєструватись. Спробуй ще раз.");
     } finally {

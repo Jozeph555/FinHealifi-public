@@ -4,6 +4,8 @@
 JWT_SECRET_KEY, FERNET_KEY і ANTHROPIC_API_KEY обов'язкові: без них імпорт
 модуля завершується RuntimeError. APP_TODAY_OVERRIDE (YYYY-MM-DD, необов'язкова)
 підміняє «сьогодні» для плану й план-факту; неправильний формат — RuntimeError.
+ADVISOR_TEMPERATURE (число 0–1, необов'язкова, за замовчуванням 0.0) — температура
+викликів моделі радника; неправильне значення — RuntimeError.
 """
 import os
 from datetime import date, datetime
@@ -41,6 +43,34 @@ if not ANTHROPIC_API_KEY:
     )
 
 CLAUDE_MODEL = "claude-haiku-4-5-20251001"
+
+ADVISOR_TEMPERATURE_ENV = "ADVISOR_TEMPERATURE"
+ADVISOR_TEMPERATURE_DEFAULT = 0.0
+
+
+def read_advisor_temperature(env=None) -> float:
+    """Повертає температуру моделі радника з ADVISOR_TEMPERATURE або 0.0, якщо змінну не задано чи вона порожня.
+
+    Args:
+        env: Словник змінних середовища; за замовчуванням os.environ.
+
+    Raises:
+        RuntimeError: значення не число або поза межами 0–1.
+    """
+    raw = ((env if env is not None else os.environ).get(ADVISOR_TEMPERATURE_ENV) or "").strip()
+    if not raw:
+        return ADVISOR_TEMPERATURE_DEFAULT
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{ADVISOR_TEMPERATURE_ENV}={raw!r}: очікується число від 0 до 1") from exc
+    if not 0.0 <= value <= 1.0:
+        raise RuntimeError(f"{ADVISOR_TEMPERATURE_ENV}={raw!r}: очікується число від 0 до 1")
+    return value
+
+
+# Температура викликів моделі радника; читається один раз під час імпорту.
+ADVISOR_TEMPERATURE = read_advisor_temperature()
 
 # Ліміт часу MILP-розв'язувача CBC, секунди.
 MILP_TIME_LIMIT_SEC = float(os.getenv("MILP_TIME_LIMIT_SEC", "10"))

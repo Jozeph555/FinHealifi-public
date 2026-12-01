@@ -6,12 +6,14 @@ import { getLastFullMonthRange, getPeriodRange, monthsInRange, PERIOD_OPTIONS } 
 import {
   DASHBOARD_NOT_MATERIALIZED_NOTE,
   MATCHES_AVALANCHE_NOTE,
+  PAYOFF_MONTH_CAPTION,
   STRATEGY_LABELS,
   dashboardPlanView,
   isPaidOff,
   milpMatchesAvalanche,
   notPaidOffLabel,
 } from "../utils/debtPlan";
+import { monthNameUk } from "../utils/planFact";
 
 // Значення до завантаження /transactions/categories; після завантаження
 // замінюється на non_spending_categories з відповіді.
@@ -237,7 +239,17 @@ export default function Dashboard() {
                 <div>
                   <p className="text-xs text-ink/50">Місяців до погашення</p>
                   {planView.monthsToPayoff ? (
-                    <p className="font-mono text-2xl font-semibold text-forest">{planView.monthsToPayoff}</p>
+                    <>
+                      <p className="font-mono text-2xl font-semibold text-forest">{planView.monthsToPayoff}</p>
+                      {monthNameUk(planView.payoffMonth) && (
+                        <p className="mt-1 text-sm text-ink/80">
+                          {PAYOFF_MONTH_CAPTION}{" "}
+                          <span className="whitespace-nowrap font-medium text-forest">
+                            {monthNameUk(planView.payoffMonth)}
+                          </span>
+                        </p>
+                      )}
+                    </>
                   ) : (
                     <p className="text-sm font-medium text-brick">{notPaidOffLabel(planView.horizonMonths)}</p>
                   )}

@@ -14,6 +14,7 @@ from app.models.forecast import Forecast
 from app.models.milp_plan import MilpPlan
 from app.models.debt_plan import DebtBalanceCheck, DebtPayment, DebtPlanMonth, DebtPlanSchedule, DebtPlanVersion
 from app.models.sync_job import SyncJob
+from app.models.user_step_state import UserStepState
 
 
 async def init_db():

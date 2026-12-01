@@ -15,7 +15,7 @@ avalanche з позначкою fallback=True — за умови, що avalanch
 import logging
 
 from app.services.milp_optimizer import STATUS_TIME_LIMIT, optimize_milp, solve_in_thread
-from app.services.debt_rules import debt_min_payment
+from app.services.debt_rules import debt_min_payment, fit_payments_to_budget, to_kop
 
 logger = logging.getLogger(__name__)
 
@@ -27,9 +27,6 @@ STATUS_ERROR = "Error"
 
 # Статуси milp, коли розв'язувач не встиг завершити розв'язання.
 SOLVER_NOT_FINISHED_STATUSES = frozenset({STATUS_TIME_LIMIT, "Not Solved", STATUS_TIMEOUT})
-
-# Допуск перевірки «платежі місяця не перевищують бюджет», грн.
-BUDGET_TOLERANCE_UAH = 0.01
 
 
 def _heuristic_strategies(debts: list[dict], monthly_budget: float, months: int) -> dict:
@@ -54,11 +51,21 @@ def optimize_debt_repayment(debts: list[dict], monthly_budget: float, months: in
 
 
 def _within_budget(result: dict, monthly_budget: float) -> bool:
-    """Чи платежі кожного місяця результату не перевищують бюджет."""
+    """Чи сума платежів кожного місяця в копійках не перевищує бюджет у копійках (to_kop)."""
+    limit = to_kop(monthly_budget)
     return all(
-        sum(m["payments"].values()) <= monthly_budget + BUDGET_TOLERANCE_UAH
+        sum(to_kop(p) for p in m["payments"].values()) <= limit
         for m in result["monthly_log"]
     )
+
+
+def _strategy_order(debts: list[dict], balances: dict[str, float], strategy: str) -> list[dict]:
+    """Повертає борги в порядку стратегії: avalanche — за спаданням ставки, snowball — за зростанням залишку."""
+    if strategy == "avalanche":
+        return sorted(debts, key=lambda d: d["monthly_rate"], reverse=True)
+    if strategy == "snowball":
+        return sorted(debts, key=lambda d: balances[d["name"]])
+    return list(debts)
 
 
 def _avalanche_as_milp(avalanche: dict, solver_status: str) -> dict:
@@ -115,6 +122,12 @@ def simulate_strategy(debts: list[dict], monthly_budget: float,
     за зростанням залишку (snowball). Якщо цільовий борг закривається, решта
     бюджету в тому ж місяці переходить на наступний борг у цьому порядку. Для
     minimum залишок бюджету не використовується.
+
+    Платежі місяця в monthly_log — у цілих копійках (fit_payments_to_budget):
+    якщо неокруглена сума вкладається в бюджет, сума в копійках теж не більша
+    за бюджет; надлишок від округлення знімається спершу з боргів, що
+    лишаються відкритими, у порядку стратегії. Мінімальні платежі, більші за
+    бюджет, лишаються як є.
 
     Args:
         debts: Борги з ключами name, balance, monthly_rate, debt_type, min_payment.
@@ -176,13 +189,21 @@ def simulate_strategy(debts: list[dict], monthly_budget: float,
                 payments[target["name"]] += extra
                 remaining_budget -= extra
 
+        # Платежі місяця для журналу в цілих копійках, сума не більша за бюджет:
+        # надлишок від округлення знімається спершу з боргів, що лишаються
+        # відкритими, у порядку стратегії.
+        order = [d["name"] for d in _strategy_order(debts, balances, strategy)]
+        open_after = [n for n in order if balances[n] - payments[n] > 0]
+        payments_kop = fit_payments_to_budget(
+            payments, monthly_budget, open_after + [n for n in order if n not in open_after])
+
         for name in balances:
             balances[name] = max(0, balances[name] - payments[name])
 
         monthly_log.append({
             "month": month,
             "balances": {k: round(v, 2) for k, v in balances.items()},
-            "payments": {k: round(v, 2) for k, v in payments.items()},
+            "payments": {k: kop / 100 for k, kop in payments_kop.items()},
             "interest": {k: round(v, 2) for k, v in interest_this_month.items()},
             "total_balance": round(sum(balances.values()), 2)
         })

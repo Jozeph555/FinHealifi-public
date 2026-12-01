@@ -29,6 +29,7 @@ from app.models.milp_plan import MilpPlan
 from app.models.sync_job import SyncJob
 from app.models.category_training_example import CategoryTrainingExample
 from app.models.user_category import UserCategory
+from app.models.user_step_state import UserStepState
  
 config = context.config
  

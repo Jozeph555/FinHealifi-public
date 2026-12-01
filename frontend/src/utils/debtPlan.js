@@ -166,6 +166,17 @@ export function draftView(draft, active) {
   };
 }
 
+// Підпис блоку платежів місяця: «цього місяця» — лише коли показано запис розкладу
+// на поточний місяць (currentMonthRows — результат currentMonthPayments, не null);
+// інакше (розклад чернетки без дат, прийнятий план без запису на поточний місяць) —
+// «в перший місяць плану».
+export const DRAFT_FIRST_MONTH_HEADING = "Скільки платити в перший місяць плану";
+export const THIS_MONTH_HEADING = "Скільки платити цього місяця";
+
+export function firstMonthHeading(currentMonthRows) {
+  return currentMonthRows ? THIS_MONTH_HEADING : DRAFT_FIRST_MONTH_HEADING;
+}
+
 export const BUILD_TIME_PREVIEW_CAPTION = "за залишками на момент побудови";
 
 // Речення про очікувану версію: «Новий план (додатковий платіж X) почне діяти з …». Якщо версія
@@ -195,8 +206,29 @@ export function draftDetailsCaption(draft, active) {
     return `Останній побудований план, очікує початку дії з ${formatDateUk(pending.effective_from)}`;
   }
   const accepted = [effective, active].find((v) => v && v.source_plan_id === draft.plan_id);
+  if (accepted && recalculatedFromActual(accepted)) return BUILD_TIME_DETAILS_CAPTION;
   if (accepted) return `Розрахунок прийнятого плану, діє з ${formatDateUk(accepted.effective_from)}`;
   return "Чернетка";
+}
+
+export const BUILD_TIME_DETAILS_CAPTION = "Розрахунок на момент побудови плану";
+
+// Версія розрахована від фактичних залишків на початок місяця дії (зафіксована), а не від залишків чернетки.
+function recalculatedFromActual(version) {
+  return version.start_kind === "month_start_actual" && Boolean(version.materialized);
+}
+
+// Пояснення замість місяців, переплати й порівняння стратегій чернетки на «Боргах», якщо з неї прийнято
+// версію, перераховану від фактичних залишків: числа чернетки тоді не збігаються з числами прийнятого
+// плану, тож показуються лише числа прийнятого плану. null — числа чернетки показуються.
+export function draftNumbersReplacedNote(draft, active) {
+  if (!draft || !active) return null;
+  const accepted = [active.effective, active].find((v) => v && v.source_plan_id === draft.plan_id);
+  if (!accepted || !recalculatedFromActual(accepted)) return null;
+  return (
+    `Прийнятий план перераховано від фактичних залишків на ${formatDateUk(accepted.effective_from)}, ` +
+    "тому строк і переплата — лише в блоці «Прийнятий план» вище. Нижче — графік на момент побудови."
+  );
 }
 
 // Повідомлення про склад боргів для прийнятого плану (GET /debt/plan/active). Остання прийнята
@@ -307,6 +339,66 @@ export function draftTotals(plan) {
   };
 }
 
+// --- Чернетка: орієнтовне закриття і зміна щомісячного платежу -----------------------------------
+
+export const DRAFT_PAYOFF_CAPTION = "Орієнтовно закриття:";
+export const DRAFT_PAYOFF_NOTE =
+  "Після прийняття розклад рахується від 1-го числа наступного місяця, тож дата може змінитися.";
+
+// "YYYY-MM" орієнтовного закриття чернетки: місяць today (серверна дата) + months_to_payoff − 1, бо чернетка
+// рахується від місяця побудови. Щойно побудована чернетка (source "fresh", відповідь POST /debt/optimize без
+// полів актуальності) вважається актуальною. null — чернетка неактуальна (змінилися залишки чи склад боргів,
+// або актуальність невідома), не погашає борги за горизонт, або today не дата.
+export function draftPayoffMonth(draft, today) {
+  if (!draft) return null;
+  const current = draft.source === "fresh" || (draft.balances_changed === false && draft.structure_changed === false);
+  if (!current) return null;
+  const months = draft.months_to_payoff;
+  if (!Number.isInteger(months) || months < 1) return null;
+  const match = /^(\d{4})-(\d{2})/.exec(String(today ?? ""));
+  if (!match) return null;
+  const index = Number(match[1]) * 12 + (Number(match[2]) - 1) + (months - 1);
+  return `${Math.floor(index / 12)}-${String((index % 12) + 1).padStart(2, "0")}`;
+}
+
+// «Щомісячний платіж: було A грн, стане B грн»; null — одна із сум невідома.
+export function monthlyPaymentChangeText(fromTotal, toTotal) {
+  if (typeof fromTotal !== "number" || typeof toTotal !== "number") return null;
+  return `Щомісячний платіж: було ${formatUah(fromTotal)}, стане ${formatUah(toTotal)}`;
+}
+
+// Попередження перед прийняттям чернетки: «Разом» нового плану більше за «Разом» чинного (порівняння в
+// копійках). Прийняття не блокує. null — не зростає або одна із сум невідома.
+export function paymentIncreaseWarning(currentTotal, newTotal) {
+  if (typeof currentTotal !== "number" || typeof newTotal !== "number") return null;
+  const diffKop = Math.round(newTotal * 100) - Math.round(currentTotal * 100);
+  if (diffKop <= 0) return null;
+  return `Щомісячний платіж зростає на ${formatUah(diffKop / 100)}. Переконайся, що це посильно.`;
+}
+
+// --- Додатковий платіж для нового плану --------------------------------------------------------
+
+// Сума обов'язкових платежів активних боргів на сьогодні (current_min_payment з GET /debt), грн;
+// null — у когось із боргів поля немає.
+export function currentMinTotal(debts) {
+  const active = (debts ?? []).filter((d) => d.is_active !== false);
+  if (active.some((d) => typeof d.current_min_payment !== "number")) return null;
+  return Math.round(active.reduce((sum, d) => sum + d.current_min_payment, 0) * 100) / 100;
+}
+
+// Додатковий платіж за замовчуванням: щоб «Разом на місяць» нового плану лишився як у прийнятому —
+// max(0, Разом прийнятого − обов'язкові платежі з поточним складом боргів), до копійки.
+// null — прийнятого плану з сумою «Разом» або суми обов'язкових немає.
+export function defaultExtraPayment(acceptedTotal, minTotal) {
+  if (typeof acceptedTotal !== "number" || typeof minTotal !== "number") return null;
+  return Math.max(0, Math.round((acceptedTotal - minTotal) * 100) / 100);
+}
+
+// Число для поля вводу: "1500", "666.67".
+export function extraInputText(value) {
+  return Number.isInteger(value) ? String(value) : value.toFixed(2);
+}
+
 export function versionTotals(active) {
   return {
     min: active?.min_payments_total ?? null,
@@ -325,6 +417,9 @@ export const DASHBOARD_COMPARISON_OTHER_DRAFT_NOTE = "Порівняння ст�
 
 export const ACCEPTANCE_BALANCES_CAPTION = "за залишками на момент прийняття";
 
+// Підпис місяця закриття боргів за прийнятим планом (payoff_month версії з GET /debt/plan/active).
+export const PAYOFF_MONTH_CAPTION = "За прийнятим планом борги закриються:";
+
 // Що показує Dashboard у блоці плану. active — GET /debt/plan/active (null — прийнятого плану
 // немає), draft — GET /debt/plan/latest (null — чернетки немає). Якщо є прийнятий план,
 // показується чинна версія (effective, а без неї — прийнята), інакше остання чернетка.
@@ -332,7 +427,8 @@ export const ACCEPTANCE_BALANCES_CAPTION = "за залишками на мом�
 // start_kind=acceptance_balances) з підписом «за залишками на момент прийняття»; для версії від
 // залишків на початок місяця дії порівняння немає — замість нього пояснення.
 // Повертає null або { kind: "accepted" | "draft", caption, pendingText, materialized,
-// monthsToPayoff, totalInterest, horizonMonths, comparison, comparisonCaption, comparisonNote }.
+// monthsToPayoff, payoffMonth, totalInterest, horizonMonths, comparison, comparisonCaption, comparisonNote }.
+// payoffMonth — "YYYY-MM" закриття за прийнятим планом; для чернетки — null.
 export function dashboardPlanView(active, draft) {
   if (active) {
     const shown = active.effective ?? active;
@@ -351,6 +447,7 @@ export function dashboardPlanView(active, draft) {
       pendingText: pending ? pendingPlanText(pending) : null,
       materialized: Boolean(shown.materialized),
       monthsToPayoff: shown.months_to_payoff ?? null,
+      payoffMonth: shown.payoff_month ?? null,
       totalInterest: shown.total_interest ?? null,
       horizonMonths: null,
       comparison,
@@ -365,6 +462,7 @@ export function dashboardPlanView(active, draft) {
       pendingText: null,
       materialized: true,
       monthsToPayoff: draft.months_to_payoff ?? null,
+      payoffMonth: null,
       totalInterest: draft.total_interest_paid ?? null,
       horizonMonths: draft.horizon_months ?? null,
       comparison: draft.comparison ?? null,

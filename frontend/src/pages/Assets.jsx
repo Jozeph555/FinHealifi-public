@@ -1,5 +1,8 @@
 import { useState, useEffect } from "react";
+import { useSearchParams } from "react-router-dom";
 import api from "../services/api";
+import StepSkip from "../components/StepSkip";
+import useStepCompletion from "../hooks/useStepCompletion";
 import { formatUah } from "../utils/money";
 import AmountRow, { RowAction } from "../components/ui/AmountRow";
 
@@ -184,6 +187,17 @@ export default function Assets() {
     loadAll();
   }, []);
 
+  const { complete } = useStepCompletion();
+  // ?add=1: після завантаження — прокрутка до форми додавання й фокус на першому полі.
+  const [searchParams] = useSearchParams();
+  const addRequested = searchParams.get("add") === "1";
+  useEffect(() => {
+    if (isLoading || !addRequested) return;
+    const section = document.getElementById("add-asset");
+    section?.scrollIntoView?.({ block: "start" });
+    section?.querySelector("input")?.focus({ preventScroll: true });
+  }, [isLoading, addRequested]);
+
   async function handleAddAsset(e) {
     e.preventDefault();
     setFormError(null);
@@ -192,6 +206,7 @@ export default function Assets() {
       await api.post("/assets", buildPayload(form));
       setForm(emptyForm);
       await loadAll();
+      complete();
     } catch (err) {
       setFormError(err.response?.data?.detail || "Не вдалося додати актив.");
     } finally {
@@ -255,7 +270,10 @@ export default function Assets() {
 
   return (
     <div className="space-y-6">
-      <h1 className="font-display text-2xl font-semibold text-forest">Активи</h1>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="font-display text-2xl font-semibold text-forest">Активи</h1>
+        <StepSkip stepKey="assets" label="Пропустити" savedText={null} />
+      </div>
 
       {/* Список активних активів */}
       <section className="rounded-xl border border-ink/10 bg-white p-5">
@@ -328,7 +346,7 @@ export default function Assets() {
       </section>
 
       {/* Форма додавання активу */}
-      <section className="rounded-xl border border-ink/10 bg-white p-5">
+      <section id="add-asset" className="scroll-mt-4 rounded-xl border border-ink/10 bg-white p-5">
         <h2 className="mb-4 text-sm font-medium uppercase tracking-wide text-ink/50">
           Додати актив
         </h2>

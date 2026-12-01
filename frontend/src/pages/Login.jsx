@@ -17,7 +17,7 @@ export default function Login() {
     setIsSubmitting(true);
     try {
       await login(email, password);
-      navigate("/dashboard");
+      navigate("/");
     } catch (err) {
       setError(err.response?.data?.detail || "Не вдалося увійти. Спробуй ще раз.");
     } finally {

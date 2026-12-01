@@ -1,0 +1,5 @@
+# Налаштування coverage для pytest --cov.
+[run]
+# SQLAlchemy asyncio виконує запити через greenlet: без цього рядки після
+# await на сесії БД не записуються як виконані.
+concurrency = greenlet,thread

@@ -17,6 +17,20 @@ import pandas as pd
 import pytest
 
 import scripts.analysis.berka_backtest as backtest
+
+
+def _git_repo_available() -> bool:
+    """True, якщо git доступний і корінь репозиторію — git-робоча копія."""
+    import shutil
+    import subprocess
+
+    if shutil.which("git") is None:
+        return False
+    try:
+        subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=backtest.ROOT, stderr=subprocess.DEVNULL)
+    except (subprocess.CalledProcessError, OSError):
+        return False
+    return True
 from scripts.analysis.berka_backtest import (
     GROUPS,
     T1,
@@ -201,6 +215,7 @@ def test_claim_output_dir_refuses_second_run(tmp_path):
         claim_output_dir(run_dir)
 
 
+@pytest.mark.skipif(not _git_repo_available(), reason="немає git або .git: freeze_record читає git-ревізію")
 def test_freeze_record_hashes_config_and_models(tmp_path):
     config = tmp_path / "config.json"
     config.write_text('{"a": 1}')

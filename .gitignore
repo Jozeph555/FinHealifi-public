@@ -113,3 +113,9 @@ data/external/berka/*
 !data/external/caixabank_tx/
 data/external/caixabank_tx/*
 !data/external/caixabank_tx/README.md
+
+# Результати бенчмарків (лише локально, не для публічного репо)
+results/
+
+# Збірка фронтенду для сесій тестування зручності (scripts/usability_session.py)
+frontend/dist-usability/

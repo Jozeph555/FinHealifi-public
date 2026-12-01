@@ -1,19 +1,22 @@
-import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
+import { BrowserRouter, Routes, Route, Navigate, useLocation } from "react-router-dom";
 import { AuthProvider, useAuth } from "./context/AuthContext";
 import Layout from "./components/Layout";
+import PageShell from "./components/PageShell";
 
 import Login from "./pages/Login";
 import Register from "./pages/Register";
 import Onboarding from "./pages/Onboarding";
 import Dashboard from "./pages/Dashboard";
 import Debts from "./pages/Debts";
-import Assets from "./pages/Assets";
-import Loans from "./pages/Loans";
-import Advisor from "./pages/Advisor";
+import AssetsHub from "./pages/AssetsHub";
+import Home from "./pages/Home";
+import Capacity from "./pages/Capacity";
 import Transactions from "./pages/Transactions";
 
-function ProtectedRoute({ children }) {
+// shell=false — сторінка без PageShell (головна).
+function ProtectedRoute({ children, shell = true }) {
   const { user, isLoading } = useAuth();
+  const location = useLocation();
 
   if (isLoading) {
     return (
@@ -27,7 +30,8 @@ function ProtectedRoute({ children }) {
     return <Navigate to="/login" replace />;
   }
 
-  return <Layout>{children}</Layout>;
+  // key: на кожному маршруті — новий PageShell зі своєю ознакою «відкрито з головної».
+  return <Layout>{shell ? <PageShell key={location.pathname}>{children}</PageShell> : children}</Layout>;
 }
 
 function AppRoutes() {
@@ -71,27 +75,28 @@ function AppRoutes() {
         path="/assets"
         element={
           <ProtectedRoute>
-            <Assets />
+            <AssetsHub />
           </ProtectedRoute>
         }
       />
+      <Route path="/loans" element={<Navigate to="/assets?tab=loans" replace />} />
       <Route
-        path="/loans"
+        path="/capacity"
         element={
           <ProtectedRoute>
-            <Loans />
+            <Capacity />
           </ProtectedRoute>
         }
       />
+      <Route path="/advisor" element={<Navigate to="/" replace />} />
       <Route
-        path="/advisor"
+        path="/"
         element={
-          <ProtectedRoute>
-            <Advisor />
+          <ProtectedRoute shell={false}>
+            <Home />
           </ProtectedRoute>
         }
       />
-      <Route path="/" element={<Navigate to="/dashboard" replace />} />
     </Routes>
   );
 }

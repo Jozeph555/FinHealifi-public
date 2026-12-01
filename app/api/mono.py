@@ -33,6 +33,40 @@ class ConnectRequest(BaseModel):
     token: str
 
 
+# Числові коди валют ISO 4217 → літерні; решта лишається числовим кодом.
+CURRENCY_CODES = {980: "UAH", 840: "USD", 978: "EUR"}
+
+
+def currency_label(code) -> str | None:
+    """Повертає літерний код валюти (UAH, USD, EUR) або числовий код рядком; None, якщо коду немає."""
+    if code is None:
+        return None
+    try:
+        return CURRENCY_CODES.get(int(code), str(code))
+    except (TypeError, ValueError):
+        return str(code)
+
+
+def pan_last4(masked_pan: list | None) -> str | None:
+    """Повертає останні 4 цифри першої маски картки (maskedPan) або None, якщо маски немає."""
+    first = (masked_pan or [None])[0]
+    digits = "".join(ch for ch in str(first or "") if ch.isdigit())
+    return digits[-4:] if len(digits) >= 4 else None
+
+
+def account_summary(acc: dict) -> dict:
+    """Складає короткий опис рахунку Monobank для вибору: id, тип як є, валюта, останні 4 цифри картки.
+
+    Баланс, IBAN і повна маска картки не включаються.
+    """
+    return {
+        "id": acc["id"],
+        "type": acc.get("type"),
+        "currency": currency_label(acc.get("currencyCode")),
+        "pan_last4": pan_last4(acc.get("maskedPan")),
+    }
+
+
 SYNC_MONTHS_MIN = 1
 SYNC_MONTHS_MAX = 24
 
@@ -52,7 +86,9 @@ async def connect_monobank(
     """Перевіряє токен Monobank і створює рахунки користувача.
 
     Токен зберігається зашифрованим; для вже підключених рахунків він
-    оновлюється. Повертає 400, якщо токен не пройшов перевірку.
+    оновлюється. accounts — опис кожного рахунку токена (id, type, currency,
+    pan_last4) з тієї самої відповіді Monobank, без балансу, IBAN і повної
+    маски картки. Повертає 400, якщо токен не пройшов перевірку.
     """
     try:
         client_info = await get_client_info(request.token)
@@ -93,6 +129,7 @@ async def connect_monobank(
         "accounts_existing": existing_accounts,
         "account_ids": created_accounts + existing_accounts,  # усі рахунки токена — для /mono/sync/start
         "accounts_total": len(client_info.get("accounts", [])),
+        "accounts": [account_summary(acc) for acc in client_info.get("accounts", [])],
     }
 
 

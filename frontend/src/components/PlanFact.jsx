@@ -108,6 +108,14 @@ export default function PlanFact({ debts, today, onLedgerChange, focusRequest, r
     onLedgerChange?.();
   }
 
+  // Кнопка «Внести платіж» у заголовку: прокрутка до форми і фокус на виборі боргу.
+  const paymentFormRef = useRef(null);
+  const debtSelectRef = useRef(null);
+  function goToPaymentForm() {
+    paymentFormRef.current?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+    debtSelectRef.current?.focus({ preventScroll: true });
+  }
+
   const months = planFact?.months ?? [];
   const selected = months.find((m) => m.month === month) ?? null;
   const names = Object.fromEntries([
@@ -117,10 +125,21 @@ export default function PlanFact({ debts, today, onLedgerChange, focusRequest, r
 
   return (
     <section ref={sectionRef} className="rounded-xl border border-ink/10 bg-white p-5">
-      <h2 className="mb-4 text-sm font-medium uppercase tracking-wide text-ink/50">План і факт</h2>
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-sm font-medium uppercase tracking-wide text-ink/50">План і факт</h2>
+        {debts.length > 0 && (
+          <button
+            type="button"
+            onClick={goToPaymentForm}
+            className="rounded-lg bg-forest px-3 py-1.5 text-sm font-medium text-paper transition hover:bg-forest-light"
+          >
+            Внести платіж
+          </button>
+        )}
+      </div>
 
       <div className="space-y-5">
-        <PaymentForm debts={debts} today={today} onSaved={refresh} />
+        <PaymentForm debts={debts} today={today} onSaved={refresh} formRef={paymentFormRef} debtSelectRef={debtSelectRef} />
 
         {loadError && <p className="text-sm text-ink/60">{loadError}</p>}
 
@@ -386,7 +405,8 @@ function CumulativeSummary({ cumulative }) {
 }
 
 // Форма «Внести платіж»: борг, дата (сьогодні за Києвом), сума в гривнях. Плановою сумою не заповнюється.
-function PaymentForm({ debts, today, onSaved }) {
+// formRef і debtSelectRef — для кнопки «Внести платіж» у заголовку блоку.
+function PaymentForm({ debts, today, onSaved, formRef, debtSelectRef }) {
   const [debtId, setDebtId] = useState("");
   const [paidOn, setPaidOn] = useState(today);
   const [amount, setAmount] = useState("");
@@ -431,14 +451,20 @@ function PaymentForm({ debts, today, onSaved }) {
   if (debts.length === 0) return null;
 
   return (
-    <form onSubmit={handleSubmit} noValidate className="space-y-3 rounded-lg border border-ink/10 p-3">
+    <form
+      id="payment-form"
+      ref={formRef}
+      onSubmit={handleSubmit}
+      noValidate
+      className="scroll-mt-24 space-y-3 rounded-lg border border-ink/10 p-3"
+    >
       <p className="text-sm font-medium text-ink">Внести платіж</p>
       <div className="grid gap-3 sm:grid-cols-3">
         <div>
           <label className="mb-1 block text-xs text-ink/60" htmlFor="payment-debt">
             Борг
           </label>
-          <select id="payment-debt" value={debtId} onChange={(e) => setDebtId(e.target.value)} className={INPUT_CLASS}>
+          <select id="payment-debt" ref={debtSelectRef} value={debtId} onChange={(e) => setDebtId(e.target.value)} className={INPUT_CLASS}>
             <option value="">— вибери борг —</option>
             {debts.map((d) => (
               <option key={d.id} value={d.id}>

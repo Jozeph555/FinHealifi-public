@@ -490,6 +490,33 @@ def _content_matches_date(series: pd.Series, sample_size: int = 10) -> bool:
     return (ok / len(sample)) >= 0.8
  
  
+# Заголовок з окремим словом «дебет»/«кредит» (debit/credit) у будь-якому регістрі.
+_DEBIT_CREDIT_HEADER_RE = re.compile(r"\b(дебет|кредит|debit|credit)\b", re.IGNORECASE)
+
+DEBIT_CREDIT_UNSUPPORTED = (
+    "Виписки з колонками «Дебет» і «Кредит» не підтримуються: суми з них імпортувалися б "
+    "з неправильним знаком. Збережи виписку з однією колонкою суми (витрати зі знаком мінус) "
+    "або з окремими колонками видатку й надходження і перевір мапінг колонок на кроці перегляду."
+)
+
+
+def reject_debit_credit_headers(headers: list) -> None:
+    """Відхиляє виписку, в заголовках якої є окреме слово «дебет»/«кредит» (debit/credit).
+
+    Raises:
+        ValueError: DEBIT_CREDIT_UNSUPPORTED, якщо такий заголовок є.
+    """
+    if any(_DEBIT_CREDIT_HEADER_RE.search(str(h)) for h in headers if not is_blank(h)):
+        raise ValueError(DEBIT_CREDIT_UNSUPPORTED)
+
+
+def is_blank(value) -> bool:
+    """Повертає True для порожньої клітинки: NaN, None або рядок з пробілів."""
+    if isinstance(value, str):
+        return not value.strip()
+    return bool(pd.isna(value))
+
+
 def _clean_number(value: str) -> float:
     """Перетворює число банківського формату ('1 254,66') на float."""
     cleaned = str(value).replace("\xa0", " ").replace(" ", "").replace(",", ".")
@@ -636,6 +663,7 @@ def parse_statement(file_bytes: bytes, filename: str) -> dict:
     """Розбирає файл виписки для попереднього перегляду.
 
     Читає файл, знаходить заголовки, зіставляє колонки й перевіряє залишок.
+    Виписку із заголовками «дебет»/«кредит» відхиляє (reject_debit_credit_headers).
 
     Args:
         file_bytes: Вміст файлу.
@@ -651,6 +679,7 @@ def parse_statement(file_bytes: bytes, filename: str) -> dict:
     # перенесення .attrs на похідні DataFrame.
     pdf_diagnostics = raw_df.attrs.get("pdf_diagnostics")
     header_row = find_header_row(raw_df)
+    reject_debit_credit_headers(raw_df.iloc[header_row].tolist())
     mapping = map_columns(raw_df, header_row)
     data = raw_df.iloc[header_row + 1:].reset_index(drop=True)
 
@@ -708,7 +737,9 @@ def parse_statement(file_bytes: bytes, filename: str) -> dict:
     headers = raw_df.iloc[header_row].fillna("").astype(str).tolist()
     preview_rows = []
     for _, row in data.head(5).iterrows():
-        preview_rows.append({headers[i]: row.iloc[i] for i in range(len(headers))})
+        preview_rows.append({
+            headers[i]: None if is_blank(row.iloc[i]) else row.iloc[i] for i in range(len(headers))
+        })
  
     return {
         "header_row": header_row,

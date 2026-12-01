@@ -110,10 +110,11 @@ async def test_closed_month_without_payments_and_version_comparison(db_session, 
     previous = next(s for s in sentences if s.startswith("Попередній план"))
     assert previous.startswith(
         f"Попередній план (діяв з 1 листопада 2026) рахувався від залишків на 14 листопада 2026 р.: "
-        f"закриття — {ledger.month_name(_payoff(v1))}, "
-        f"переплата {format_uah(ledger.kop_to_uah(v1.total_interest_kop))} грн; "
-        f"чинний рахується від залишків на 1 грудня 2026 р.: закриття — {ledger.month_name(_payoff(v2))}, "
-        f"переплата {format_uah(ledger.kop_to_uah(v2.total_interest_kop))} грн; у чинному "), previous
+        f"закриття — {ledger.month_name(_payoff(v1))}; "
+        f"чинний рахується від залишків на 1 грудня 2026 р.: закриття — {ledger.month_name(_payoff(v2))}; "
+        f"у чинному "), previous
+    assert previous.endswith("Переплати версій не порівнюються: вони рахуються від різних дат і залишків."), previous
+    assert "переплата" not in previous, previous
     assert find_banned_words(text) == []
 
 

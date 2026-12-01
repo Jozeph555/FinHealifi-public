@@ -87,6 +87,8 @@ ACCEPTED_PLAN_NOT_FIXED_SENTENCE = (
     "Новий прийнятий план уже діє, але його розклад ще не зафіксовано: "
     "натисни «Зафіксувати попередній місяць» на сторінці «Борги»."
 )
+# Завершення речення «Попередній план …», коли версії рахуються від залишків на різні дати.
+INTEREST_NOT_COMPARABLE_SENTENCE = "Переплати версій не порівнюються: вони рахуються від різних дат і залишків."
 # Розподіл бюджету в контрольному прогоні сценарію «якби» для прийнятої версії.
 REFERENCE_STRATEGY = "avalanche"
 MONTH_STATUS_HEADER = "Статус закритих місяців від першого прийнятого плану:"
@@ -972,20 +974,28 @@ async def _month_status_sentences(session: AsyncSession, user_id: str, today: da
     return lines
 
 
+def _start_date(v: DebtPlanVersion) -> date:
+    """Дата стартових залишків розрахунку версії: дата прийняття або перше число місяця дії."""
+    return v.accepted_on if v.start_kind == "acceptance_balances" else v.effective_from
+
+
 def _start_date_text(v: DebtPlanVersion) -> str:
     """Дата стартових залишків розрахунку версії: «5 листопада 2026 р.»."""
-    start = v.accepted_on if v.start_kind == "acceptance_balances" else v.effective_from
-    return f"{ledger.date_text(start)} р."
+    return f"{ledger.date_text(_start_date(v))} р."
+
+
+def _payoff_shift_text(prev_payoff: date, current_payoff: date) -> str:
+    """Зсув місяця закриття чинної версії проти попередньої словами."""
+    shift = (current_payoff.year - prev_payoff.year) * 12 + current_payoff.month - prev_payoff.month
+    if shift == 0:
+        return "закриття в тому самому місяці"
+    return f"закриття на {abs(shift)} міс. {'пізніше' if shift > 0 else 'раніше'}"
 
 
 def _version_delta_text(prev: DebtPlanVersion, prev_payoff: date, current: DebtPlanVersion,
                         current_payoff: date) -> str:
     """Різниця закриття (міс.) і переплати (цілі грн) чинної версії проти попередньої словами."""
-    shift = (current_payoff.year - prev_payoff.year) * 12 + current_payoff.month - prev_payoff.month
-    if shift == 0:
-        payoff = "закриття в тому самому місяці"
-    else:
-        payoff = f"закриття на {abs(shift)} міс. {'пізніше' if shift > 0 else 'раніше'}"
+    payoff = _payoff_shift_text(prev_payoff, current_payoff)
     diff = debt_outcome.whole_uah(current.total_interest_kop) - debt_outcome.whole_uah(prev.total_interest_kop)
     if diff == 0:
         interest = "переплата та сама"
@@ -999,7 +1009,10 @@ def _previous_version_sentence(versions: list[DebtPlanVersion], current: DebtPla
 
     Містить дати стартових залишків обох розрахунків (дата прийняття для
     версії від залишків на дату прийняття, перше число місяця дії для версії
-    від фактичних залишків), закриття й переплату кожної та їх різницю.
+    від фактичних залишків), місяць закриття кожної і зсув закриття. Переплата
+    кожної версії та їх різниця — лише коли дати стартових залишків однакові;
+    інакше переплата кожної версії враховує відсотки від своєї дати старту,
+    тож замість переплат іде INTEREST_NOT_COMPARABLE_SENTENCE.
     """
     previous = [v for v in versions
                 if v.id != current.id and versions_service.version_acted(v) and v.effective_from < current.effective_from]
@@ -1019,6 +1032,12 @@ def _previous_version_sentence(versions: list[DebtPlanVersion], current: DebtPla
     prev_payoff, current_payoff = payoff(prev), payoff(current)
     if prev_payoff is None or current_payoff is None:
         return None
+    if _start_date(prev) != _start_date(current):
+        return (f"Попередній план (діяв з {ledger.date_text(prev.effective_from)}) рахувався від залишків на "
+                f"{_start_date_text(prev)}: закриття — {ledger.month_name(prev_payoff)}; "
+                f"чинний рахується від залишків на {_start_date_text(current)}: "
+                f"закриття — {ledger.month_name(current_payoff)}; "
+                f"у чинному {_payoff_shift_text(prev_payoff, current_payoff)}. {INTEREST_NOT_COMPARABLE_SENTENCE}")
     return (f"Попередній план (діяв з {ledger.date_text(prev.effective_from)}) рахувався від залишків на "
             f"{_start_date_text(prev)}: {summary(prev, prev_payoff)}; "
             f"чинний рахується від залишків на {_start_date_text(current)}: {summary(current, current_payoff)}; "

@@ -477,7 +477,7 @@ def test_plan_unavailable_sentence_names_real_ui():
     debts_page = (Path(__file__).resolve().parents[1] / "frontend/src/pages/Debts.jsx").read_text()
     assert "«Побудувати план»" in PLAN_UNAVAILABLE_SENTENCE and '"Побудувати план"' in debts_page
     assert "«Борги»" in PLAN_UNAVAILABLE_SENTENCE and ">Борги</h1>" in debts_page
-    assert "Додатковий платіж на місяць" in debts_page
+    assert "Додатковий платіж для нового плану" in debts_page
     for phrase in ("внес", "стратегі"):
         assert phrase not in PLAN_UNAVAILABLE_SENTENCE
 
@@ -534,6 +534,28 @@ def test_system_prompt_rules():
         assert fragment in SYSTEM_PROMPT, fragment
     # Резерв згадується лише в прикладі сценарію «якби», не як загальне правило.
     assert "резерв" not in SYSTEM_PROMPT.split(EXAMPLES_HEADER)[0]
+
+
+def test_system_prompt_rules_on_causes_arithmetic_hypotheticals_and_glossary():
+    """Правила про причини, арифметику, гіпотетичні питання й довідник визначень — у частині правил промпту.
+
+    Перевіряється лише наявність правил; поведінку моделі показує тільки живий прогін.
+    """
+    rules = SYSTEM_PROMPT.split(EXAMPLES_HEADER)[0]
+    for fragment in (
+        "«У даних немає причини цієї зміни»",
+        "Не виконуй арифметики й не обчислюй дат",
+        "не додавай, не віднімай, не виводь нових",
+        "скажи, що розрахунку немає",
+        "не стверджуй ні напрямку, ні величини",
+        "«лавина» — гасіння спершу боргу з найвищою ставкою, решта платить мінімум",
+        "«сніжна куля» — спершу борг із найменшим залишком",
+        "платіж складається з відсотків і суми, що зменшує борг",
+        "мінімальний платіж — найменша сума, яку банк вимагає цього місяця",
+    ):
+        assert fragment in rules, fragment
+    glossary = rules[rules.index("Довідник визначень"):]
+    assert not any(ch.isdigit() for ch in glossary), glossary
 
 
 def test_banned_words_include_calques_and_verdicts():

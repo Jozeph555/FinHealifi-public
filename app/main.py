@@ -19,6 +19,7 @@ from app.api.advisor import router as advisor_router
 from app.api.forecast import router as forecast_router
 from app.api.imports import router as imports_router
 from app.api.transactions import router as transactions_router
+from app.api.home import router as home_router
 from app.core.config import APP_TODAY_OVERRIDE_ENV, today_override
 from app.services.scheduler import start_scheduler, stop_scheduler
 
@@ -74,6 +75,7 @@ app.include_router(banks_router)
 app.include_router(advisor_router)
 app.include_router(imports_router)
 app.include_router(transactions_router)
+app.include_router(home_router)
 
 
 @app.get("/")

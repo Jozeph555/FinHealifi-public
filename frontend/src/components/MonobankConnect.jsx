@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import api from "../services/api";
 import { clampInteger, normalizeIntegerInput } from "../utils/numberInput";
+import { initialMonoSelection, monoAccountLabel, monoAccountOption, monoAccountsById } from "../utils/monobank";
 
 // Глибина історії, місяців: ті самі межі, що в API (SyncStartRequest.months).
 const MONTHS_MIN = 1;
@@ -15,6 +16,8 @@ export default function MonobankConnect({ onDone }) {
 
   const [accounts, setAccounts] = useState([]);
   const [selectedAccounts, setSelectedAccounts] = useState([]);
+  // Тип, валюта й останні 4 цифри картки за id рахунку (для підпису).
+  const [accountInfo, setAccountInfo] = useState({});
   // Рядок, щоб поле можна було очистити під час набору; число — clampInteger.
   const [months, setMonths] = useState(String(MONTHS_DEFAULT));
 
@@ -28,8 +31,11 @@ export default function MonobankConnect({ onDone }) {
     setIsSubmitting(true);
     try {
       const res = await api.post("/mono/connect", { token });
+      const byId = monoAccountsById(res.data.accounts);
       setAccounts(res.data.account_ids);
-      setSelectedAccounts(res.data.account_ids); // за замовчуванням обрані всі
+      setAccountInfo(byId);
+      // За замовчуванням обрані гривневі рахунки, крім ФОП; не-гривневі недоступні.
+      setSelectedAccounts(initialMonoSelection(res.data.account_ids, byId));
       setStep("accounts");
     } catch (err) {
       setError(err.response?.data?.detail || "Не вдалося підключити токен.");
@@ -120,17 +126,36 @@ export default function MonobankConnect({ onDone }) {
         <div className="space-y-4">
           <p className="text-sm text-ink/70">Обери рахунки для синхронізації:</p>
           <div className="space-y-2">
-            {accounts.map((id) => (
-              <label key={id} className="flex items-center gap-2 rounded-lg border border-ink/10 px-3 py-2">
-                <input
-                  type="checkbox"
-                  checked={selectedAccounts.includes(id)}
-                  onChange={() => toggleAccount(id)}
-                  className="accent-forest"
-                />
-                <span className="font-mono text-xs text-ink/70">{id}</span>
-              </label>
-            ))}
+            {accounts.map((id) => {
+              const option = monoAccountOption(accountInfo[id]);
+              return (
+                <label
+                  key={id}
+                  className={`flex items-start gap-2 rounded-lg border border-ink/10 px-3 py-2 ${
+                    option.supported ? "" : "cursor-not-allowed bg-ink/5"
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    value={id}
+                    disabled={!option.supported}
+                    checked={option.supported && selectedAccounts.includes(id)}
+                    onChange={() => toggleAccount(id)}
+                    className="mt-1 accent-forest"
+                  />
+                  <span className="min-w-0">
+                    {accountInfo[id] ? (
+                      <span className={`block text-sm ${option.supported ? "text-ink" : "text-ink/50"}`}>
+                        {monoAccountLabel(accountInfo[id], id)}
+                      </span>
+                    ) : (
+                      <span className="block font-mono text-xs text-ink/70">{id}</span>
+                    )}
+                    {option.note && <span className="block text-xs text-ink/50">{option.note}</span>}
+                  </span>
+                </label>
+              );
+            })}
           </div>
           <div>
             <label className="mb-1 block text-sm font-medium text-ink" htmlFor="sync-months">
@@ -194,7 +219,7 @@ export default function MonobankConnect({ onDone }) {
             onClick={onDone}
             className="w-full rounded-lg bg-gold px-4 py-2.5 font-medium text-ink transition hover:bg-gold-light"
           >
-            Перейти до Dashboard
+            Перейти до огляду
           </button>
         </div>
       )}

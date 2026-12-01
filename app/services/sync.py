@@ -7,6 +7,10 @@
 - run_periodic_sync — щоденна інкрементальна синхронізація всіх рахунків
   Monobank, викликається планувальником (app/services/scheduler.py).
 
+Обидва шляхи синхронізують лише гривневі рахунки (Account.currency_code
+"980"); рахунки в іншій валюті або без коду валюти пропускаються без запитів
+до Monobank, у лог пишеться лише їхня кількість.
+
 Після завантаження обидва шляхи запускають категоризацію і видалення
 дублікатів між джерелами.
 """
@@ -33,6 +37,14 @@ from app.services.categorization import categorize_all_transactions
 from app.services.dedup import remove_duplicate_transactions
 from app.core.security import decrypt_token
 import asyncio
+
+# Код гривні ISO 4217 у полі Account.currency_code (рядок).
+UAH_CURRENCY_CODE = "980"
+
+
+def is_uah_account(account: Account) -> bool:
+    """Чи рахунок гривневий: синхронізуються лише рахунки з currency_code "980"."""
+    return account.currency_code == UAH_CURRENCY_CODE
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +84,7 @@ async def run_sync_job(job_id: str, user_id: str, encrypted_token: str, months: 
     categorizing -> completed (або failed). Після завантаження запускаються
     категоризація і видалення дублікатів; кількість видалених зберігається в
     SyncJob.duplicates_removed (None, якщо дедуплікація не вдалася).
+    Рахунки не в гривні (is_uah_account) пропускаються.
 
     Args:
         job_id: Id запису SyncJob.
@@ -87,7 +100,14 @@ async def run_sync_job(job_id: str, user_id: str, encrypted_token: str, months: 
         if job is None:
             return
 
-        account_ids = job.account_ids
+        job_accounts = (await session.execute(
+            select(Account).where(Account.id.in_(job.account_ids))
+        )).scalars().all()
+        uah_ids = {a.id for a in job_accounts if is_uah_account(a)}
+        account_ids = [account_id for account_id in job.account_ids if account_id in uah_ids]
+        skipped = len(job.account_ids) - len(account_ids)
+        if skipped:
+            logger.info("Sync job=%s: пропущено рахунків не в гривні: %d", job_id, skipped)
         all_windows = {
             account_id: compute_chunks(months) for account_id in account_ids
         }
@@ -191,6 +211,7 @@ async def run_periodic_sync(session=None):
       усіма запитами.
     - Помилка одного рахунку записується в його last_sync_status і
       last_sync_error, решта рахунків обробляється далі.
+    - Рахунки не в гривні (is_uah_account) пропускаються.
 
     Після завантаження запускає категоризацію й видалення дублікатів; помилки
     цих кроків лише логуються.
@@ -233,7 +254,11 @@ async def _run_periodic_sync(session) -> None:
     result = await session.execute(
         select(Account).where(Account.source_type == "monobank_api")
     )
-    accounts = [a for a in result.scalars().all() if a.mono_token_encrypted]
+    with_token = [a for a in result.scalars().all() if a.mono_token_encrypted]
+    accounts = [a for a in with_token if is_uah_account(a)]
+    skipped = len(with_token) - len(accounts)
+    if skipped:
+        logger.info("Періодичний sync: пропущено рахунків не в гривні: %d", skipped)
     if not accounts:
         return
 

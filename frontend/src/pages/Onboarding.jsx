@@ -3,6 +3,8 @@ import { useNavigate } from "react-router-dom";
 import MonobankConnect from "../components/MonobankConnect";
 import CsvImport from "../components/CsvImport";
 import ManualEntry from "../components/ManualEntry";
+import StepSkip from "../components/StepSkip";
+import useStepCompletion from "../hooks/useStepCompletion";
 
 const SOURCES = [
   {
@@ -25,9 +27,12 @@ const SOURCES = [
 export default function Onboarding() {
   const [source, setSource] = useState(null);
   const navigate = useNavigate();
+  const { fromHome, complete } = useStepCompletion();
 
+  // З головної — лишаємося тут і показуємо наступний крок; інакше — на головну.
   function handleDone() {
-    navigate("/dashboard");
+    if (fromHome) complete();
+    else navigate("/");
   }
 
   return (
@@ -51,6 +56,9 @@ export default function Onboarding() {
               <p className="text-sm text-ink/50">{s.description}</p>
             </button>
           ))}
+          <div className="pt-2">
+            <StepSkip stepKey="import" label="Додам вручну" />
+          </div>
         </div>
       )}
 
